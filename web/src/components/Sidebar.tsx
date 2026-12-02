@@ -1,202 +1,184 @@
 'use client'
+
+import { useEffect, useRef, useState } from 'react'
 import Link from 'next/link'
-import { usePathname } from 'next/navigation'
-import { TokenLensLogo } from './TokenLensLogo.tsx'
+import { usePathname, useRouter, useSearchParams } from 'next/navigation'
+import { useWorkspace } from '../providers/WorkspaceProvider.tsx'
+import { ThemeToggle } from './ThemeToggle.tsx'
 import {
   IconLayoutDashboard,
-  IconChartBar,
-  IconFileText,
-  IconGitBranch,
-  IconShieldLock,
+  IconListDetails,
   IconKey,
-  IconLayersIntersect,
   IconUsers,
   IconChartLine,
   IconBell,
-  IconPlug,
-  IconHeartbeat,
-  IconDatabase,
+  IconTargetArrow,
+  IconTrendingUp,
+  IconCreditCard,
   IconUsersGroup,
-  IconClipboardList,
   IconDownload,
-  IconSettings,
+  IconAdjustmentsHorizontal,
+  IconSearch,
+  IconLogout,
 } from '@tabler/icons-react'
+import { signOut } from '../lib/auth-client.ts'
 
-type NavItem = {
-  href: string
-  label: string
-  icon: React.ReactNode
-  badge?: string
-  tab?: string
-}
+type NavItem = { href: string; label: string; icon: React.ReactNode }
+type NavSection = { title: string; items: NavItem[] }
 
-type NavSection = {
-  title: string
-  items: NavItem[]
-}
+const I = { size: 16, stroke: 1.6 } as const
 
+// Only routes with a real router behind them appear here. Pages still backed by
+// placeholder data (health, cache, environments, audit, providers, guardrails,
+// traces) stay unlinked until their services exist.
 const SECTIONS: NavSection[] = [
   {
-    title: 'Overview',
+    title: 'Monitor',
     items: [
-      { href: '/dashboard', label: 'Overview', icon: <IconLayoutDashboard size={14} /> },
+      { href: '/dashboard', label: 'Overview', icon: <IconLayoutDashboard {...I} /> },
+      { href: '/dashboard/logs', label: 'Requests', icon: <IconListDetails {...I} /> },
+      { href: '/dashboard/analytics', label: 'Cost', icon: <IconChartLine {...I} /> },
+      { href: '/dashboard/customers', label: 'Customers', icon: <IconUsers {...I} /> },
+      { href: '/dashboard/forecasting', label: 'Forecast', icon: <IconTrendingUp {...I} /> },
     ],
   },
   {
-    title: 'Analytics',
+    title: 'Control',
     items: [
-      { href: '/dashboard/analytics', label: 'Usage & Analytics', icon: <IconChartBar size={14} /> },
-      { href: '/dashboard/logs', label: 'Request Logs', icon: <IconFileText size={14} /> },
-      { href: '/dashboard/analytics', label: 'Traces', icon: <IconGitBranch size={14} />, badge: 'new', tab: 'traces' },
+      { href: '/dashboard/keys', label: 'Keys', icon: <IconKey {...I} /> },
+      { href: '/dashboard/budget', label: 'Budgets', icon: <IconTargetArrow {...I} /> },
+      { href: '/dashboard/budget?tab=alerts', label: 'Alerts', icon: <IconBell {...I} /> },
     ],
   },
   {
-    title: 'Governance',
+    title: 'Workspace',
     items: [
-      { href: '/dashboard/guardrails', label: 'Guardrails', icon: <IconShieldLock size={14} /> },
-      { href: '/dashboard/keys', label: 'Virtual Keys', icon: <IconKey size={14} /> },
-      { href: '/dashboard/environments', label: 'Environments', icon: <IconLayersIntersect size={14} />, badge: 'new' },
-    ],
-  },
-  {
-    title: 'Intelligence',
-    items: [
-      { href: '/dashboard/customers', label: 'Customers', icon: <IconUsers size={14} /> },
-      { href: '/dashboard/forecasting', label: 'Forecasting', icon: <IconChartLine size={14} />, badge: 'new' },
-      { href: '/dashboard/budget', label: 'Alerts', icon: <IconBell size={14} /> },
-    ],
-  },
-  {
-    title: 'Infrastructure',
-    items: [
-      { href: '/dashboard/providers', label: 'Providers', icon: <IconPlug size={14} /> },
-      { href: '/dashboard/health', label: 'Gateway Health', icon: <IconHeartbeat size={14} />, badge: 'new' },
-      { href: '/dashboard/cache', label: 'Cache', icon: <IconDatabase size={14} /> },
-    ],
-  },
-  {
-    title: 'Team & Access',
-    items: [
-      { href: '/dashboard/settings', label: 'Team Management', icon: <IconUsersGroup size={14} />, tab: 'team' },
-      { href: '/dashboard/audit', label: 'Audit Log', icon: <IconClipboardList size={14} /> },
-      { href: '/dashboard/export', label: 'Export Center', icon: <IconDownload size={14} /> },
-    ],
-  },
-  {
-    title: 'Settings',
-    items: [
-      { href: '/dashboard/settings', label: 'General Settings', icon: <IconSettings size={14} /> },
+      { href: '/dashboard/settings?tab=team', label: 'Team', icon: <IconUsersGroup {...I} /> },
+      { href: '/dashboard/billing', label: 'Billing', icon: <IconCreditCard {...I} /> },
+      { href: '/dashboard/export', label: 'Export', icon: <IconDownload {...I} /> },
+      { href: '/dashboard/settings', label: 'Settings', icon: <IconAdjustmentsHorizontal {...I} /> },
     ],
   },
 ]
 
 export function Sidebar() {
   const pathname = usePathname()
+  const search = useSearchParams()
+  const router = useRouter()
+  const { workspace, user } = useWorkspace()
+  const tab = search.get('tab')
+  const [q, setQ] = useState('')
+  const searchRef = useRef<HTMLInputElement>(null)
+
+  useEffect(() => {
+    function onKey(e: KeyboardEvent) {
+      if (e.key.toLowerCase() === 'k' && (e.metaKey || e.ctrlKey)) {
+        e.preventDefault()
+        searchRef.current?.focus()
+      }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [])
 
   function isActive(item: NavItem): boolean {
     if (item.href === '/dashboard') return pathname === '/dashboard'
-    if (item.label === 'Team Management') return pathname.startsWith('/dashboard/settings')
-    if (item.label === 'General Settings') return pathname === '/dashboard/settings'
-    return pathname.startsWith(item.href)
+    if (item.label === 'Team') return pathname.startsWith('/dashboard/settings') && tab === 'team'
+    if (item.label === 'Settings') return pathname.startsWith('/dashboard/settings') && tab !== 'team'
+    if (item.label === 'Alerts') return pathname.startsWith('/dashboard/budget') && tab === 'alerts'
+    if (item.label === 'Budgets') return pathname.startsWith('/dashboard/budget') && tab !== 'alerts'
+    return pathname.startsWith(item.href.split('?')[0] ?? item.href)
   }
 
   return (
-    <aside
-      style={{
-        width: 200,
-        background: '#FAFAFA',
-        borderRight: '1px solid #E4E4E7',
-        display: 'flex',
-        flexDirection: 'column',
-        flexShrink: 0,
-        overflowY: 'auto',
-        zIndex: 10,
-      }}
-    >
-      {/* Logo */}
-      <div
-        style={{
-          padding: '14px 16px',
-          display: 'flex',
-          alignItems: 'center',
-          gap: 7,
-          borderBottom: '1px solid #E4E4E7',
-          flexShrink: 0,
-        }}
-      >
-        <TokenLensLogo size={20} />
-        <span style={{ fontSize: 13, fontWeight: 600, color: '#0D0D0D', letterSpacing: '-0.01em' }}>
-          TokenLens
+    <aside className="dash-side">
+      <div className="dash-brand">
+        <svg width="22" height="22" viewBox="0 0 24 24" aria-hidden>
+          <rect x="2" y="2" width="20" height="20" rx="5" fill="var(--t1)" />
+          <circle cx="11.5" cy="11.5" r="4.5" fill="none" stroke="var(--bg)" strokeWidth="2" />
+          <path d="M15 15l3.5 3.5" stroke="var(--bg)" strokeWidth="2" strokeLinecap="round" />
+        </svg>
+        <span>TokenLens</span>
+      </div>
+
+      <div className="dash-ws" title={workspace.name}>
+        <span className="dash-ws-mark" aria-hidden>
+          {workspace.name.trim().charAt(0).toUpperCase() || 'W'}
+        </span>
+        <span className="dash-ws-meta">
+          <strong>{workspace.name}</strong>
+          <span>Workspace</span>
         </span>
       </div>
 
-      {/* Nav */}
-      <div style={{ padding: '6px 0', flex: 1 }}>
-        {SECTIONS.map((section, si) => (
-          <div key={section.title}>
-            {si > 0 && (
-              <div style={{ height: 1, background: '#E4E4E7', margin: '6px 12px' }} />
-            )}
-            <div
-              style={{
-                fontSize: 10,
-                fontWeight: 500,
-                color: '#A1A1AA',
-                padding: '10px 16px 3px',
-                letterSpacing: '0.02em',
-              }}
-            >
-              {section.title}
-            </div>
+      <form
+        className="dash-search"
+        role="search"
+        onSubmit={(e) => {
+          e.preventDefault()
+          router.push(q.trim() ? `/dashboard/logs?model=${encodeURIComponent(q.trim())}` : '/dashboard/logs')
+        }}
+      >
+        <IconSearch size={14} stroke={1.8} />
+        <input
+          ref={searchRef}
+          value={q}
+          onChange={(e) => setQ(e.target.value)}
+          placeholder="Search requests"
+          aria-label="Find requests by model"
+        />
+        <kbd>⌘K</kbd>
+      </form>
+
+      <nav className="dash-nav" aria-label="Primary">
+        {SECTIONS.map((section) => (
+          <div key={section.title} className="nav-group">
+            <div className="nav-label">{section.title}</div>
             {section.items.map((item) => {
-              const active = isActive(item)
-              const href = item.tab ? `${item.href}?tab=${item.tab}` : item.href
+              const on = isActive(item)
               return (
                 <Link
-                  key={`${item.href}-${item.label}`}
-                  href={href}
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    gap: 7,
-                    padding: '6px 10px',
-                    margin: '1px 8px',
-                    borderRadius: 7,
-                    cursor: 'pointer',
-                    color: active ? '#0D0D0D' : '#52525B',
-                    background: active ? '#EBEBEC' : 'transparent',
-                    fontWeight: active ? 500 : 400,
-                    fontSize: 12,
-                    textDecoration: 'none',
-                    transition: 'all 0.08s',
-                    whiteSpace: 'nowrap',
-                    userSelect: 'none',
-                  }}
-                  onMouseEnter={(e) => {
-                    if (!active) {
-                      e.currentTarget.style.background = '#F0F0F2'
-                      e.currentTarget.style.color = '#18181B'
-                    }
-                  }}
-                  onMouseLeave={(e) => {
-                    if (!active) {
-                      e.currentTarget.style.background = 'transparent'
-                      e.currentTarget.style.color = '#52525B'
-                    }
-                  }}
+                  key={item.href}
+                  href={item.href}
+                  className="nav-item"
+                  data-on={on}
+                  aria-current={on ? 'page' : undefined}
                 >
-                  <span style={{ flexShrink: 0, opacity: active ? 1 : 0.8, display: 'flex' }}>{item.icon}</span>
-                  <span style={{ flex: 1 }}>{item.label}</span>
-                  {item.badge && (
-                    <span style={{ fontSize: 10, color: '#C4C4C4', fontWeight: 400 }}>
-                      {item.badge}
-                    </span>
-                  )}
+                  {item.icon}
+                  <span>{item.label}</span>
                 </Link>
               )
             })}
           </div>
         ))}
+      </nav>
+
+      <div className="dash-side-foot">
+        <div className="dash-theme-row">
+          <span>Theme</span>
+          <ThemeToggle />
+        </div>
+        <div className="dash-user">
+          <div className="dash-avatar" aria-hidden>
+            {user.initials}
+          </div>
+          <div className="dash-user-meta">
+            <div className="dash-user-name">{user.name ?? user.firstName}</div>
+            <div className="dash-user-email">{user.email}</div>
+          </div>
+          <button
+            type="button"
+            className="dash-signout"
+            title="Sign out"
+            onClick={async () => {
+              await signOut()
+              router.push('/login')
+            }}
+          >
+            <IconLogout size={15} stroke={1.7} />
+            <span className="tl-sr">Sign out</span>
+          </button>
+        </div>
       </div>
     </aside>
   )

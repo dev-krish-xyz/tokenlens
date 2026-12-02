@@ -5,7 +5,13 @@ import { findByUserId } from '@tokenlens/shared/workspaceRepo'
 import type { Workspace } from '@tokenlens/shared'
 
 export async function getSession() {
-  return auth.api.getSession({ headers: await headers() })
+  try {
+    return await auth.api.getSession({ headers: await headers() })
+  } catch {
+    // Postgres/Dragonfly down or Better Auth query failure — treat as logged out
+    // instead of a Next.js 500 overlay.
+    return null
+  }
 }
 
 export async function requireSession() {

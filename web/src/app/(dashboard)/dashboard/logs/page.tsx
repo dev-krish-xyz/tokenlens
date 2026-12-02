@@ -1,56 +1,65 @@
 'use client'
-import { useState, useEffect, useRef } from 'react'
+
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import Link from 'next/link'
 import { useQueryState, parseAsInteger } from 'nuqs'
+import {
+  IconBan,
+  IconCheck,
+  IconChevronDown,
+  IconChevronUp,
+  IconCircleX,
+  IconCopy,
+  IconDownload,
+  IconMinus,
+  IconSearch,
+  IconX,
+} from '@tabler/icons-react'
 import { trpc } from '../../../../trpc/client.ts'
-
-const VALID_PROVIDERS = ['openai', 'anthropic', 'gemini'] as const
-type ValidProvider = (typeof VALID_PROVIDERS)[number]
-
-function asProvider(p: string | null): ValidProvider | undefined {
-  if (!p) return undefined
-  return (VALID_PROVIDERS as readonly string[]).includes(p) ? (p as ValidProvider) : undefined
-}
-
-function formatRelative(dateStr: string): string {
-  const date = new Date(dateStr.includes('T') ? dateStr : dateStr.replace(' ', 'T') + 'Z')
-  const diffSec = Math.floor((Date.now() - date.getTime()) / 1000)
-  if (diffSec < 60) return `${diffSec}s ago`
-  const diffMin = Math.floor(diffSec / 60)
-  if (diffMin < 60) return `${diffMin}m ago`
-  const diffHour = Math.floor(diffMin / 60)
-  if (diffHour < 24) return `${diffHour}h ago`
-  return `${Math.floor(diffHour / 24)}d ago`
-}
-
-function statusChip(code: number): { color: string } {
-  if (code >= 500) return { color: '#EF4444' }
-  if (code >= 400) return { color: '#F59E0B' }
-  return { color: '#10B981' }
-}
-
-const DATE_OPTIONS = [
-  { label: '7d', value: 7 },
-  { label: '30d', value: 30 },
-  { label: '90d', value: 90 },
-]
+import {
+  Empty,
+  SampleBadge,
+  Section,
+  SectionError,
+  Skel,
+  StatStrip,
+  StatStripSkeleton,
+} from '../../../../components/ledger/primitives.tsx'
+import { compact, int, money, moneyAuto, ms, niceMax, pct, utcTime } from '../../../../components/ledger/format.ts'
+import { providerName } from '../../../../features/cost-dashboard/overview/OverviewPage.tsx'
 
 const LIMIT = 50
+const PROVIDERS = ['openai', 'anthropic', 'gemini'] as const
+const STATUSES = ['ok', 'failed', 'blocked'] as const
+type Provider = (typeof PROVIDERS)[number]
+type Status = (typeof STATUSES)[number]
 
-const TH_STYLE: React.CSSProperties = {
-  padding: '9px 16px',
-  textAlign: 'left',
-  fontSize: 11,
-  fontWeight: 400,
-  color: 'var(--t3)',
-  background: 'var(--bg)',
-  borderBottom: '1px solid var(--border)',
-  whiteSpace: 'nowrap',
+const RANGE_OPTIONS = [
+  { label: 'Last 24 hours', value: 1 },
+  { label: 'Last 7 days', value: 7 },
+  { label: 'Last 30 days', value: 30 },
+  { label: 'Last 90 days', value: 90 },
+] as const
+
+const COLS = '128px 112px minmax(150px, 1.4fr) 128px 84px 74px 92px 84px minmax(96px, 0.8fr)'
+
+function asOneOf<T extends string>(list: readonly T[], v: string | null): T | undefined {
+  return v && (list as readonly string[]).includes(v) ? (v as T) : undefined
 }
 
-const TD_STYLE: React.CSSProperties = {
-  padding: '11px 16px',
-  fontSize: 12,
-  borderBottom: '1px solid var(--border)',
+type Row = {
+  requestId: string
+  provider: string
+  model: string
+  tokensIn: number
+  tokensOut: number
+  costUsd: number
+  latencyMs: number
+  statusCode: number
+  envTag: string
+  featureTag: string
+  userIdTag: string
+  createdAt: string
 }
 
 export default function LogsPage() {
@@ -58,426 +67,544 @@ export default function LogsPage() {
   const [model, setModel] = useQueryState('model')
   const [provider, setProvider] = useQueryState('provider')
   const [userId, setUserId] = useQueryState('userId')
+  const [env, setEnv] = useQueryState('env')
+  const [status, setStatus] = useQueryState('status')
   const [page, setPage] = useQueryState('page', parseAsInteger.withDefault(1))
+  const [selected, setSelected] = useQueryState('req')
+  const [live, setLive] = useState(true)
+  const [search, setSearch] = useState(userId ?? '')
 
+  useEffect(() => {
+    if (search === (userId ?? '')) return
+    const t = setTimeout(() => {
+      void setUserId(search.trim() || null)
+      void setPage(1)
+    }, 300)
+    return () => clearTimeout(t)
+  }, [search]) // eslint-disable-line react-hooks/exhaustive-deps
+
+  const filters = {
+    days,
+    model: model ?? undefined,
+    provider: asOneOf(PROVIDERS, provider),
+    userId: userId ?? undefined,
+    env: env ?? undefined,
+    status: asOneOf(STATUSES, status),
+  }
+  const refetchInterval = live && page === 1 ? 10_000 : false
+  const logsQ = trpc.cost.getRequestLogs.useQuery(
+    { ...filters, limit: LIMIT, offset: (page - 1) * LIMIT },
+    { refetchInterval, placeholderData: (prev) => prev },
+  )
+  const statsQ = trpc.cost.getRequestStats.useQuery(filters, { refetchInterval, placeholderData: (prev) => prev })
+  const modelsQ = trpc.cost.getTopModels.useQuery({ days })
+  const envQ = trpc.cost.getSpendByTag.useQuery({ days, dimension: 'env' })
+
+  const rows: Row[] = useMemo(() => logsQ.data?.rows ?? [], [logsQ.data])
+  const total = logsQ.data?.total ?? 0
   const offset = (page - 1) * LIMIT
+  const selIdx = rows.findIndex((r) => r.requestId === selected)
+  const sel = selIdx >= 0 ? rows[selIdx] : undefined
 
-  const [modelInput, setModelInput] = useState(model ?? '')
-  const [userIdInput, setUserIdInput] = useState(userId ?? '')
-  const modelMounted = useRef(false)
-  const userIdMounted = useRef(false)
-
-  useEffect(() => {
-    if (!modelMounted.current) { modelMounted.current = true; return }
-    const t = setTimeout(() => { void setModel(modelInput || null); void setPage(1) }, 300)
-    return () => clearTimeout(t)
-  }, [modelInput]) // eslint-disable-line react-hooks/exhaustive-deps
-
-  useEffect(() => {
-    if (!userIdMounted.current) { userIdMounted.current = true; return }
-    const t = setTimeout(() => { void setUserId(userIdInput || null); void setPage(1) }, 300)
-    return () => clearTimeout(t)
-  }, [userIdInput]) // eslint-disable-line react-hooks/exhaustive-deps
-
-  const hasFilters = !!model || !!provider || !!userId || days !== 7
-
-  function clearFilters() {
-    setModelInput('')
-    setUserIdInput('')
+  const anyFilter = !!(model || provider || userId || env || status)
+  const reset = () => {
+    setSearch('')
     void setModel(null)
     void setProvider(null)
     void setUserId(null)
-    void setDays(7)
+    void setEnv(null)
+    void setStatus(null)
+    void setPage(1)
+  }
+  const onFilter = (set: (v: string | null) => Promise<URLSearchParams>) => (v: string) => {
+    void set(v || null)
     void setPage(1)
   }
 
-  const { data, isLoading } = trpc.cost.getRequestLogs.useQuery({
-    days,
-    model: model ?? undefined,
-    provider: asProvider(provider),
-    userId: userId ?? undefined,
-    limit: LIMIT,
-    offset,
-  })
+  const exportCsv = useCallback(() => {
+    const head = ['time_utc', 'request_id', 'provider', 'model', 'status', 'tokens_in', 'tokens_out', 'latency_ms', 'cost_usd', 'env', 'feature', 'customer']
+    const esc = (v: string | number) => `"${String(v).replace(/"/g, '""')}"`
+    const body = rows.map((r) =>
+      [r.createdAt, r.requestId, r.provider, r.model, r.statusCode, r.tokensIn, r.tokensOut, r.latencyMs, r.costUsd, r.envTag, r.featureTag, r.userIdTag].map(esc).join(','),
+    )
+    const blob = new Blob([[head.join(','), ...body].join('\n')], { type: 'text/csv' })
+    const a = document.createElement('a')
+    a.href = URL.createObjectURL(blob)
+    a.download = `tokenlens-requests-page${page}.csv`
+    a.click()
+    URL.revokeObjectURL(a.href)
+  }, [rows, page])
 
-  const rows = data?.rows ?? []
-  const total = data?.total ?? 0
-  const start = Math.min(offset + 1, total)
-  const end = Math.min(offset + LIMIT, total)
+  const s = statsQ.data
+  const rangeLabel = RANGE_OPTIONS.find((o) => o.value === days)?.label ?? `Last ${days} days`
 
   return (
-    <div style={{ padding: 24 }}>
-      {/* Header */}
-      <div
-        style={{
-          display: 'flex',
-          alignItems: 'flex-start',
-          justifyContent: 'space-between',
-          marginBottom: 20,
-        }}
-      >
+    <div className="lg">
+      <header className="lg-head">
         <div>
-          <div style={{ fontSize: 17, fontWeight: 600, letterSpacing: '-0.01em' }}>
-            Request Logs
-          </div>
-          <div style={{ fontSize: 12, color: 'var(--t3)', marginTop: 2 }}>
-            All gateway requests with cost, latency, and status
-          </div>
+          <h1>Requests</h1>
+          <div className="lg-head-sub">Every call through the gateway, newest first. Prompt and completion bodies are never stored.</div>
         </div>
-      </div>
-
-      {/* Table card */}
-      <div
-        style={{
-          background: 'var(--surface)',
-          borderRadius: 12,
-          overflow: 'hidden',
-          marginBottom: 16,
-        }}
-      >
-        {/* Card header + filters */}
-        <div
-          style={{
-            display: 'flex',
-            alignItems: 'center',
-            justifyContent: 'space-between',
-            padding: '14px 18px',
-            borderBottom: '1px solid var(--border)',
-            flexWrap: 'wrap',
-            gap: 8,
-          }}
-        >
-          <div style={{ fontSize: 13, fontWeight: 500 }}>Request Logs</div>
-          <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' }}>
-            {/* Date range */}
-            <div
-              style={{
-                display: 'flex',
-                gap: 4,
-                background: 'var(--border)',
-                borderRadius: 10,
-                padding: 4,
-              }}
-            >
-              {DATE_OPTIONS.map((opt) => (
-                <button
-                  key={opt.value}
-                  onClick={() => { void setDays(opt.value); void setPage(1) }}
-                  style={{
-                    padding: '5px 12px',
-                    borderRadius: 7,
-                    fontSize: 11,
-                    fontWeight: 500,
-                    cursor: 'pointer',
-                    border: 'none',
-                    background: days === opt.value ? 'var(--surface)' : 'transparent',
-                    color: days === opt.value ? 'var(--t1)' : 'var(--t3)',
-                    boxShadow: days === opt.value ? '0 1px 4px rgba(0,0,0,.08)' : 'none',
-                  }}
-                >
-                  {opt.label}
-                </button>
-              ))}
-            </div>
-
-            <input
-              value={modelInput}
-              onChange={(e) => setModelInput(e.target.value)}
-              placeholder="Filter by model…"
-              style={{
-                padding: '6px 10px',
-                borderRadius: 8,
-                border: '1px solid var(--border)',
-                fontSize: 12,
-                background: 'var(--surface)',
-                color: 'var(--t1)',
-                outline: 'none',
-                fontFamily: 'monospace',
-                width: 160,
-              }}
-            />
-
-            <select
-              value={provider ?? ''}
-              onChange={(e) => { void setProvider(e.target.value || null); void setPage(1) }}
-              style={{
-                padding: '6px 10px',
-                borderRadius: 8,
-                border: '1px solid var(--border)',
-                fontSize: 12,
-                background: 'var(--surface)',
-                color: 'var(--t2)',
-                outline: 'none',
-                cursor: 'pointer',
-              }}
-            >
-              <option value="">All providers</option>
-              <option value="openai">OpenAI</option>
-              <option value="anthropic">Anthropic</option>
-              <option value="gemini">Gemini</option>
-            </select>
-
-            <input
-              value={userIdInput}
-              onChange={(e) => setUserIdInput(e.target.value)}
-              placeholder="Customer ID…"
-              style={{
-                padding: '6px 10px',
-                borderRadius: 8,
-                border: '1px solid var(--border)',
-                fontSize: 12,
-                background: 'var(--surface)',
-                color: 'var(--t1)',
-                outline: 'none',
-                fontFamily: 'monospace',
-                width: 140,
-              }}
-            />
-
-            {hasFilters && (
-              <button
-                onClick={clearFilters}
-                style={{
-                  padding: '6px 12px',
-                  borderRadius: 8,
-                  border: '1px solid var(--border)',
-                  background: 'var(--surface)',
-                  fontSize: 12,
-                  color: 'var(--t2)',
-                  cursor: 'pointer',
-                }}
-              >
-                Clear
-              </button>
-            )}
-          </div>
+        <div className="lg-head-actions">
+          <button type="button" className="lg-btn" aria-pressed={live} onClick={() => setLive((v) => !v)} title="Refresh every 10 seconds">
+            <span className="lg-live-dot" />
+            {live ? 'Live' : 'Paused'}
+          </button>
+          <button type="button" className="lg-btn" onClick={exportCsv} disabled={rows.length === 0}>
+            <IconDownload size={14} stroke={1.8} aria-hidden />
+            Export CSV
+          </button>
         </div>
+      </header>
 
-        {/* Table */}
-        <div style={{ overflowX: 'auto' }}>
-          {isLoading ? (
-            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-              <thead>
-                <tr>
-                  {['Request ID', 'Model', 'Status', 'Tokens In', 'Tokens Out', 'Cost', 'Latency', 'Time', 'Env', 'Customer'].map((h) => (
-                    <th key={h} style={TH_STYLE}>{h}</th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {Array.from({ length: 5 }).map((_, i) => (
-                  <tr key={i} style={{ borderBottom: '1px solid var(--border)' }}>
-                    {Array.from({ length: 10 }).map((_, j) => (
-                      <td key={j} style={TD_STYLE}>
-                        <div
-                          style={{ height: 14, background: '#F0F0F0', borderRadius: 3 }}
-                        />
-                      </td>
-                    ))}
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          ) : rows.length === 0 ? (
-            <div
-              style={{
-                padding: '48px 20px',
-                textAlign: 'center',
-                display: 'flex',
-                flexDirection: 'column',
-                alignItems: 'center',
-              }}
-            >
-              <div
-                style={{
-                  width: 48,
-                  height: 48,
-                  borderRadius: 14,
-                  background: '#F5F5F5',
-                  display: 'flex',
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                  marginBottom: 14,
-                  fontSize: 22,
-                }}
-              >
-                🔍
-              </div>
-              <div style={{ fontWeight: 600, marginBottom: 6 }}>No Matching Logs</div>
-              <div
-                style={{
-                  fontSize: 12,
-                  color: 'var(--t3)',
-                  maxWidth: 220,
-                  lineHeight: 1.6,
-                  marginBottom: 16,
-                }}
-              >
-                {hasFilters
-                  ? 'Try adjusting your filters or date range.'
-                  : 'No requests have been logged yet.'}
-              </div>
-              {hasFilters && (
-                <button
-                  onClick={clearFilters}
-                  style={{
-                    padding: '7px 14px',
-                    borderRadius: 8,
-                    border: '1px solid var(--border)',
-                    background: 'var(--surface)',
-                    fontSize: 12,
-                    color: 'var(--t2)',
-                    cursor: 'pointer',
-                  }}
-                >
-                  Clear Filters
-                </button>
-              )}
-            </div>
-          ) : (
-            <table style={{ width: '100%', borderCollapse: 'collapse' }}>
-              <thead>
-                <tr>
-                  {['Request ID', 'Model', 'Status', 'Tokens In', 'Tokens Out', 'Cost', 'Latency', 'Time', 'Env', 'Customer'].map((h) => (
-                    <th key={h} style={TH_STYLE}>{h}</th>
-                  ))}
-                </tr>
-              </thead>
-              <tbody>
-                {rows.map((row) => {
-                  const sc = statusChip(row.statusCode)
-                  return (
-                    <tr
-                      key={row.requestId}
-                      style={{ borderBottom: '1px solid var(--border)' }}
-                      onMouseEnter={(e) => { e.currentTarget.style.background = 'var(--bg)'; e.currentTarget.style.cursor = 'default' }}
-                      onMouseLeave={(e) => { e.currentTarget.style.background = '' }}
-                    >
-                      <td style={{ ...TD_STYLE, fontFamily: 'monospace', fontSize: 11, color: 'var(--t3)' }}>
-                        {row.requestId.slice(0, 12)}
-                      </td>
-                      <td style={{ ...TD_STYLE, fontFamily: 'monospace', fontSize: 11, maxWidth: 140 }}>
-                        <span
-                          style={{ display: 'block', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                          title={row.model}
-                        >
-                          {row.model}
-                        </span>
-                      </td>
-                      <td style={TD_STYLE}>
-                        <span
-                          style={{
-                            fontSize: 11,
-                            fontWeight: 500,
-                            color: sc.color,
-                            fontFamily: 'monospace',
-                          }}
-                        >
-                          {row.statusCode}
-                        </span>
-                      </td>
-                      <td style={{ ...TD_STYLE, fontFamily: 'monospace', textAlign: 'right' }}>
-                        {row.tokensIn.toLocaleString()}
-                      </td>
-                      <td style={{ ...TD_STYLE, fontFamily: 'monospace', textAlign: 'right' }}>
-                        {row.tokensOut.toLocaleString()}
-                      </td>
-                      <td style={{ ...TD_STYLE, fontFamily: 'monospace', textAlign: 'right' }}>
-                        ${row.costUsd.toFixed(6)}
-                      </td>
-                      <td
-                        style={{
-                          ...TD_STYLE,
-                          fontFamily: 'monospace',
-                          textAlign: 'right',
-                          color:
-                            row.latencyMs < 500
-                              ? '#16A34A'
-                              : row.latencyMs <= 2000
-                                ? 'var(--warn)'
-                                : 'var(--err)',
-                        }}
-                      >
-                        {row.latencyMs}ms
-                      </td>
-                      <td style={{ ...TD_STYLE, fontFamily: 'monospace', fontSize: 11, color: 'var(--t3)' }}>
-                        {formatRelative(row.createdAt)}
-                      </td>
-                      <td style={{ ...TD_STYLE, fontSize: 11, color: 'var(--t3)' }}>
-                        {row.envTag || '—'}
-                      </td>
-                      <td style={{ ...TD_STYLE, fontFamily: 'monospace', fontSize: 11 }}>
-                        {row.userIdTag ? (
-                          <span title={row.userIdTag}>
-                            {row.userIdTag.length > 18
-                              ? `${row.userIdTag.slice(0, 18)}…`
-                              : row.userIdTag}
-                          </span>
-                        ) : (
-                          <span style={{ color: 'var(--t3)' }}>—</span>
-                        )}
-                      </td>
-                    </tr>
-                  )
-                })}
-              </tbody>
-            </table>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: 24 }}>
+        <div className="lg-toolbar" role="search">
+          <label className="lg-search">
+            <IconSearch size={14} stroke={1.8} aria-hidden />
+            <span className="tl-sr">Customer tag</span>
+            <input
+              type="search"
+              className="lg-id"
+              value={search}
+              onChange={(e) => setSearch(e.target.value)}
+              placeholder="Customer tag, exact match"
+            />
+          </label>
+          <FilterSelect label="Model" value={model ?? ''} onChange={onFilter(setModel)}
+            options={(modelsQ.data ?? []).map((m) => ({ value: m.model, label: m.model }))} />
+          <FilterSelect label="Provider" value={provider ?? ''} onChange={onFilter(setProvider)}
+            options={PROVIDERS.map((p) => ({ value: p, label: providerName(p) }))} />
+          <FilterSelect label="Status" value={status ?? ''} onChange={onFilter(setStatus)}
+            options={[{ value: 'ok', label: 'Succeeded' }, { value: 'failed', label: 'Failed' }, { value: 'blocked', label: 'Blocked by budget' }]} />
+          <FilterSelect label="Env" value={env ?? ''} onChange={onFilter(setEnv)}
+            options={(envQ.data ?? []).filter((e) => e.tag).map((e) => ({ value: e.tag, label: e.tag }))} />
+          <FilterSelect label="Time" value={String(days)} allowAny={false}
+            onChange={(v) => { void setDays(Number(v)); void setPage(1) }}
+            options={RANGE_OPTIONS.map((o) => ({ value: String(o.value), label: o.label }))} />
+          {anyFilter && (
+            <button type="button" className="lg-btn" onClick={reset} style={{ border: 0, color: 'var(--accent)', padding: '0 8px' }}>
+              Clear filters
+            </button>
           )}
         </div>
 
-        {/* Pagination */}
-        {!isLoading && total > 0 && (
-          <div
-            style={{
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              padding: '12px 16px',
-              fontSize: 12,
-              color: 'var(--t3)',
-              borderTop: '1px solid var(--border)',
-            }}
-          >
-            <span>
-              Showing {start}–{end} of {total.toLocaleString()} requests
-            </span>
-            <div style={{ display: 'flex', gap: 4 }}>
-              <button
-                disabled={page <= 1}
-                onClick={() => void setPage(page - 1)}
-                style={{
-                  padding: '4px 10px',
-                  borderRadius: 8,
-                  border: '1px solid var(--border)',
-                  background: 'var(--surface)',
-                  fontSize: 11,
-                  color: 'var(--t2)',
-                  cursor: page <= 1 ? 'not-allowed' : 'pointer',
-                  opacity: page <= 1 ? 0.4 : 1,
-                }}
-              >
-                ← Prev
-              </button>
-              <button
-                disabled={offset + LIMIT >= total}
-                onClick={() => void setPage(page + 1)}
-                style={{
-                  padding: '4px 10px',
-                  borderRadius: 8,
-                  border: '1px solid var(--border)',
-                  background: 'var(--surface)',
-                  fontSize: 11,
-                  color: 'var(--t2)',
-                  cursor: offset + LIMIT >= total ? 'not-allowed' : 'pointer',
-                  opacity: offset + LIMIT >= total ? 0.4 : 1,
-                }}
-              >
-                Next →
-              </button>
+        {statsQ.isLoading ? (
+          <StatStripSkeleton top labels={['Requests', 'Failed', 'Blocked', 'p50 latency', 'p95 latency', 'Spend']} />
+        ) : statsQ.isError ? (
+          <SectionError onRetry={() => void statsQ.refetch()} />
+        ) : s ? (
+          <StatStrip
+            top
+            size="sm"
+            items={[
+              { label: 'Requests', value: int(s.total) },
+              { label: 'Failed', value: s.total ? `${int(s.failed)} · ${pct((s.failed / s.total) * 100, 2)}` : '0' },
+              { label: 'Blocked', value: int(s.blocked) },
+              { label: 'p50 latency', value: ms(s.p50LatencyMs) },
+              { label: 'p95 latency', value: ms(s.p95LatencyMs) },
+              { label: 'Spend', value: money(s.totalCost) },
+            ]}
+          />
+        ) : null}
+
+        <Section title="Volume" meta={rangeLabel} soft>
+          {statsQ.isLoading ? (
+            <div style={{ paddingTop: 14 }}><Skel h={120} /></div>
+          ) : s ? (
+            <VolumeChart volume={s.volume} days={days} />
+          ) : null}
+        </Section>
+      </div>
+
+      <Section
+        title="Log"
+        meta={total ? `Showing ${int(offset + 1)} to ${int(Math.min(offset + LIMIT, total))} of ${int(total)}` : undefined}
+      >
+        {logsQ.isError ? (
+          <SectionError onRetry={() => void logsQ.refetch()} />
+        ) : (
+          <div className="lg-scroll">
+            <div style={{ minWidth: 980 }}>
+              <div className="lg-th" style={{ display: 'grid', gridTemplateColumns: COLS, gap: 14, height: 36, alignItems: 'center', padding: '0 8px' }}>
+                <span>Time UTC</span>
+                <span>Request</span>
+                <span>Model</span>
+                <span>Status</span>
+                <span className="lg-r">Tokens in</span>
+                <span className="lg-r">Out</span>
+                <span className="lg-r">Latency</span>
+                <span className="lg-r">Cost</span>
+                <span>Customer</span>
+              </div>
+              {logsQ.isLoading &&
+                Array.from({ length: 8 }, (_, i) => (
+                  <div key={i} className="lg-row" style={{ height: 40, display: 'flex', alignItems: 'center', padding: '0 8px' }}>
+                    <Skel h={12} />
+                  </div>
+                ))}
+              {!logsQ.isLoading && rows.length === 0 && (
+                <Empty
+                  title={anyFilter ? 'No requests match these filters' : 'No requests in this range'}
+                  action={
+                    anyFilter ? (
+                      <button type="button" className="lg-btn" onClick={reset}>Clear filters</button>
+                    ) : days < 90 ? (
+                      <button type="button" className="lg-btn" onClick={() => void setDays(90)}>Show last 90 days</button>
+                    ) : null
+                  }
+                >
+                  {anyFilter ? 'Try a wider time range or remove a filter.' : 'Requests appear here a few seconds after they pass through the gateway.'}
+                </Empty>
+              )}
+              {rows.map((r) => {
+                const on = r.requestId === selected
+                const st = statusOf(r.statusCode)
+                return (
+                  <div
+                    key={r.requestId}
+                    className="lg-row"
+                    onClick={() => void setSelected(r.requestId)}
+                    style={{
+                      display: 'grid',
+                      gridTemplateColumns: COLS,
+                      gap: 14,
+                      height: 40,
+                      alignItems: 'center',
+                      padding: '0 8px',
+                      fontSize: 13.5,
+                      cursor: 'pointer',
+                      background: on ? 'var(--accent-bg)' : undefined,
+                      boxShadow: on ? 'inset 0 0 0 1px var(--accent)' : undefined,
+                    }}
+                  >
+                    <span className="lg-num lg-muted" style={{ fontSize: 13 }} title={r.createdAt}>
+                      {days > 1 ? `${r.createdAt.slice(5, 10)} ` : ''}
+                      {utcTime(r.createdAt).slice(0, 8)}
+                    </span>
+                    <button
+                      type="button"
+                      className="lg-id lg-ellip"
+                      onClick={(e) => { e.stopPropagation(); void setSelected(r.requestId) }}
+                      style={{ border: 0, background: 'transparent', padding: 0, color: 'var(--t1)', cursor: 'pointer', textAlign: 'left' }}
+                      aria-label={`Open request ${r.requestId}`}
+                    >
+                      {r.requestId.slice(0, 12)}
+                    </button>
+                    <span className="lg-id lg-ellip">{r.model}</span>
+                    <span style={{ display: 'flex', alignItems: 'center', gap: 7, fontSize: 13, color: st.color }}>
+                      <span style={{ width: 6, height: 6, borderRadius: '50%', background: st.dot, flex: 'none' }} />
+                      <span className="lg-num">{st.short}</span>
+                    </span>
+                    <span className="lg-num lg-r">{st.kind === 'blocked' ? '–' : int(r.tokensIn)}</span>
+                    <span className="lg-num lg-r">{st.kind === 'ok' ? int(r.tokensOut) : '–'}</span>
+                    <span className="lg-num lg-r" style={{ color: r.latencyMs > 3000 ? 'var(--err)' : undefined }}>{ms(r.latencyMs)}</span>
+                    <span className="lg-num lg-r">{r.costUsd > 0 ? moneyAuto(r.costUsd) : '–'}</span>
+                    <span className="lg-id lg-ellip lg-2">{r.userIdTag || '–'}</span>
+                  </div>
+                )
+              })}
             </div>
           </div>
         )}
-      </div>
+        <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'space-between', alignItems: 'center', gap: 12, paddingTop: 16 }}>
+          <span className="lg-muted" style={{ fontSize: 12.5 }}>Times in UTC. Provider keys never appear in logs.</span>
+          <div style={{ display: 'flex', gap: 8 }}>
+            <button type="button" className="lg-btn" disabled={page <= 1} onClick={() => void setPage(page - 1)}>Newer</button>
+            <button type="button" className="lg-btn" disabled={offset + LIMIT >= total} onClick={() => void setPage(page + 1)}>Older</button>
+          </div>
+        </div>
+      </Section>
+
+      {sel && (
+        <RequestDrawer
+          row={sel}
+          onClose={() => void setSelected(null)}
+          onPrev={selIdx > 0 ? () => void setSelected(rows[selIdx - 1]?.requestId ?? null) : undefined}
+          onNext={selIdx < rows.length - 1 ? () => void setSelected(rows[selIdx + 1]?.requestId ?? null) : undefined}
+          onSimilar={() => {
+            void setModel(sel.model)
+            void setStatus(statusOf(sel.statusCode).kind)
+            void setPage(1)
+          }}
+        />
+      )}
     </div>
   )
+}
+
+function FilterSelect({
+  label,
+  value,
+  options,
+  onChange,
+  allowAny = true,
+}: {
+  label: string
+  value: string
+  options: Array<{ value: string; label: string }>
+  onChange: (v: string) => void
+  allowAny?: boolean
+}) {
+  const current = options.find((o) => o.value === value)?.label ?? (value || 'Any')
+  return (
+    <label className="lg-filter" data-active={allowAny && !!value}>
+      {label} <b className={label === 'Model' && value ? 'lg-id' : undefined}>{current}</b>
+      <IconChevronDown size={12} stroke={2} aria-hidden />
+      <select value={value} onChange={(e) => onChange(e.target.value)} aria-label={`Filter by ${label.toLowerCase()}`}>
+        {allowAny && <option value="">Any</option>}
+        {options.map((o) => (
+          <option key={o.value} value={o.value}>{o.label}</option>
+        ))}
+      </select>
+    </label>
+  )
+}
+
+function statusOf(code: number) {
+  if (code === 429) return { kind: 'blocked' as const, short: '429 Budget', color: 'var(--warn)', dot: 'var(--warn)' }
+  if (code >= 400) return { kind: 'failed' as const, short: `${code} ${code >= 500 ? 'Upstream' : 'Error'}`, color: 'var(--err)', dot: 'var(--err)' }
+  return { kind: 'ok' as const, short: String(code), color: 'var(--t3)', dot: 'var(--axis)' }
+}
+
+// ── Volume chart ─────────────────────────────────────────────────────
+
+function VolumeChart({
+  volume,
+  days,
+}: {
+  volume: { bucketSeconds: number; buckets: Array<{ start: string; ok: number; bad: number }> }
+  days: number
+}) {
+  const H = 104
+  const step = volume.bucketSeconds * 1000
+  const map = new Map(volume.buckets.map((b) => [Date.parse(b.start.replace(' ', 'T') + 'Z'), b]))
+  const end = Math.floor(Date.now() / step) * step
+  const count = Math.max(1, Math.round((days * 86_400_000) / step))
+  const bars = Array.from({ length: count }, (_, i) => {
+    const t = end - (count - 1 - i) * step
+    const b = map.get(t)
+    return { t, ok: b?.ok ?? 0, bad: b?.bad ?? 0 }
+  })
+  const max = niceMax(Math.max(...bars.map((b) => b.ok + b.bad), 1) * 1.1)
+  const fmt = (t: number) => {
+    const d = new Date(t)
+    return step < 86_400_000 && days <= 1
+      ? d.toISOString().slice(11, 16)
+      : d.toLocaleDateString('en-US', { month: 'short', day: 'numeric', timeZone: 'UTC' })
+  }
+  const labels = [0, Math.round((count - 1) / 4), Math.round((count - 1) / 2), Math.round(((count - 1) * 3) / 4), count - 1]
+  const per = step >= 86_400_000 ? 'day' : step >= 3_600_000 ? `${step / 3_600_000} hours` : `${step / 60_000} minutes`
+  const totalBad = bars.reduce((a, b) => a + b.bad, 0)
+  return (
+    <figure style={{ margin: 0, paddingTop: 14, display: 'flex', flexDirection: 'column', gap: 10 }}>
+      <figcaption className="lg-legend" style={{ justifyContent: 'space-between' }}>
+        <span className="lg-muted">Requests per {per}</span>
+        <span style={{ display: 'flex', gap: 16 }}>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}><span className="lg-swatch" style={{ width: 8, height: 8, borderRadius: 2, background: 'var(--axis)' }} />Succeeded</span>
+          <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}><span className="lg-swatch" style={{ width: 8, height: 8, borderRadius: 2, background: 'var(--err)' }} />Failed or blocked <span className="lg-num lg-muted">{int(totalBad)}</span></span>
+        </span>
+      </figcaption>
+      <div className="lg-plot" style={{ gridTemplateColumns: '40px minmax(0,1fr)' }}>
+        <div className="lg-yaxis lg-num" style={{ height: H }}>
+          <span style={{ top: 0 }}>{compact(max)}</span>
+          <span style={{ top: H / 2 }}>{compact(max / 2)}</span>
+          <span style={{ top: H }}>0</span>
+        </div>
+        <div>
+          <div style={{ position: 'relative', height: H, display: 'flex', alignItems: 'flex-end', gap: count > 60 ? 1 : 3, borderBottom: '1px solid var(--axis)' }} role="img" aria-label={`Requests per ${per} over the selected range`}>
+            {bars.map((b) => {
+              const tot = b.ok + b.bad
+              return (
+                <span
+                  key={b.t}
+                  title={`${fmt(b.t)} · ${int(tot)} requests${b.bad ? `, ${int(b.bad)} failed or blocked` : ''}`}
+                  style={{ flex: '1 1 0', height: `${(tot / max) * 100}%`, display: 'flex', flexDirection: 'column', gap: b.bad && b.ok ? 1 : 0, minWidth: 0 }}
+                >
+                  {b.ok > 0 && <span style={{ flex: `${b.ok} 1 0px`, background: 'var(--axis)', borderRadius: b.bad ? 0 : '2px 2px 0 0' }} />}
+                  {b.bad > 0 && <span style={{ flex: `${b.bad} 1 0px`, minHeight: 2, background: 'var(--err)', borderRadius: b.ok ? 0 : '2px 2px 0 0', order: -1 }} />}
+                </span>
+              )
+            })}
+          </div>
+          <div className="lg-xaxis lg-num">
+            {labels.map((i, k) => (
+              <span key={`${i}-${k}`}>{bars[i] ? fmt(bars[i].t) : ''}</span>
+            ))}
+          </div>
+        </div>
+      </div>
+    </figure>
+  )
+}
+
+// ── Request drawer ───────────────────────────────────────────────────
+
+function RequestDrawer({
+  row,
+  onClose,
+  onPrev,
+  onNext,
+  onSimilar,
+}: {
+  row: Row
+  onClose: () => void
+  onPrev?: (() => void) | undefined
+  onNext?: (() => void) | undefined
+  onSimilar: () => void
+}) {
+  const [copied, setCopied] = useState(false)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') onClose()
+      if (e.key === 'ArrowUp' && onPrev) { e.preventDefault(); onPrev() }
+      if (e.key === 'ArrowDown' && onNext) { e.preventDefault(); onNext() }
+    }
+    window.addEventListener('keydown', onKey)
+    return () => window.removeEventListener('keydown', onKey)
+  }, [onClose, onPrev, onNext])
+
+  const st = statusOf(row.statusCode)
+  const chain = sampleChain(row)
+  const facts: Array<[string, string, 'id' | 'num' | '']> = [
+    ['Received', `${row.createdAt} UTC`, 'num'],
+    ['Model', `${row.model} · ${providerName(row.provider)}`, ''],
+    ['Environment', row.envTag || 'untagged', ''],
+    ['Feature', row.featureTag || 'untagged', ''],
+    ['Customer', row.userIdTag || 'untagged', 'id'],
+    ['Tokens', st.kind === 'blocked' ? 'none sent' : `${int(row.tokensIn)} in · ${int(row.tokensOut)} out`, 'num'],
+    ['Latency', ms(row.latencyMs), 'num'],
+    ['Billed', money(row.costUsd, 4), 'num'],
+  ]
+
+  return (
+    <aside className="lg-drawer" role="dialog" aria-modal="false" aria-labelledby="req-title">
+      <div className="lg-drawer-h">
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 4, minWidth: 0 }}>
+          <span className="lg-muted" style={{ fontSize: 12.5 }}>Request</span>
+          <h2 id="req-title" className="lg-id lg-ellip" style={{ margin: 0, fontSize: 15, fontWeight: 500 }}>{row.requestId}</h2>
+        </div>
+        <div style={{ display: 'flex', gap: 2 }}>
+          <button
+            type="button"
+            className="lg-icon-btn"
+            aria-label="Copy request id"
+            onClick={() => {
+              void navigator.clipboard.writeText(row.requestId)
+              setCopied(true)
+              setTimeout(() => setCopied(false), 1400)
+            }}
+          >
+            {copied ? <IconCheck size={16} stroke={2} /> : <IconCopy size={16} stroke={1.7} />}
+          </button>
+          <button type="button" className="lg-icon-btn" aria-label="Previous request" disabled={!onPrev} onClick={onPrev}>
+            <IconChevronUp size={16} stroke={1.8} />
+          </button>
+          <button type="button" className="lg-icon-btn" aria-label="Next request" disabled={!onNext} onClick={onNext}>
+            <IconChevronDown size={16} stroke={1.8} />
+          </button>
+          <button type="button" className="lg-icon-btn" aria-label="Close" onClick={onClose}>
+            <IconX size={16} stroke={1.8} />
+          </button>
+        </div>
+      </div>
+
+      <div className="lg-drawer-sec">
+        <div style={{ display: 'flex', alignItems: 'center', gap: 8, color: st.kind === 'ok' ? 'var(--t1)' : st.color, fontWeight: 500 }}>
+          {st.kind === 'blocked' ? <IconBan size={16} stroke={2} aria-hidden /> : st.kind === 'failed' ? <IconCircleX size={16} stroke={2} aria-hidden /> : <IconCheck size={16} stroke={2} aria-hidden />}
+          <span className="lg-num">{row.statusCode}</span>
+          {st.kind === 'blocked' ? 'Blocked by budget' : st.kind === 'failed' ? (row.statusCode >= 500 ? 'Provider error' : 'Request error') : 'Succeeded'}
+        </div>
+        <p style={{ margin: 0, fontSize: 13.5, lineHeight: 1.55, color: 'var(--t2)' }}>
+          {st.kind === 'blocked'
+            ? 'Stopped before the provider call because a key or workspace budget cap was reached. Nothing was billed.'
+            : st.kind === 'failed'
+              ? row.statusCode >= 500
+                ? 'The provider returned an error. The gateway passed back a generic error and billed only what the provider charged.'
+                : 'The request was rejected before completion. Check the request shape and the virtual key.'
+              : `Completed in ${ms(row.latencyMs)} and billed ${moneyAuto(row.costUsd)} at list price.`}
+        </p>
+        <div style={{ display: 'flex', flexWrap: 'wrap', gap: 8, paddingTop: 4 }}>
+          {st.kind === 'blocked' && (
+            <Link href="/dashboard/budget" className="lg-btn" data-variant="primary">Review budgets</Link>
+          )}
+          <button type="button" className="lg-btn" onClick={onSimilar}>Similar requests</button>
+          {row.userIdTag && (
+            <Link href={`/dashboard/customers?userId=${encodeURIComponent(row.userIdTag)}`} className="lg-btn">Customer</Link>
+          )}
+        </div>
+      </div>
+
+      <dl className="lg-dl" style={{ padding: '6px 20px 14px', borderBottom: '1px solid var(--border)' }}>
+        {facts.map(([k, v, cls]) => (
+          <div key={k} style={{ display: 'contents' }}>
+            <dt>{k}</dt>
+            <dd className={cls === 'id' ? 'lg-id' : cls === 'num' ? 'lg-num' : undefined}>{v}</dd>
+          </div>
+        ))}
+      </dl>
+
+      <section aria-labelledby="chain" className="lg-drawer-sec" style={{ borderBottom: 0 }}>
+        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+          <h3 id="chain" style={{ margin: 0, fontSize: 13.5, fontWeight: 600, display: 'flex', alignItems: 'center', gap: 8 }}>
+            Gateway chain <SampleBadge title="Sample timings. Per-step timing is not recorded yet." />
+          </h3>
+          <span className="lg-num lg-muted" style={{ fontSize: 12.5 }}>{ms(row.latencyMs)} total</span>
+        </div>
+        <ol style={{ listStyle: 'none', margin: 0, padding: 0, display: 'flex', flexDirection: 'column', gap: 8 }}>
+          {chain.map((c) => (
+            <li key={c.name} style={{ display: 'grid', gridTemplateColumns: '18px minmax(0,1fr) 100px 64px', gap: 10, alignItems: 'center', fontSize: 13 }}>
+              {c.state === 'stop' ? (
+                <IconBan size={14} stroke={2.2} color="var(--warn)" aria-label="stopped here" />
+              ) : c.state === 'skip' ? (
+                <IconMinus size={14} stroke={2.2} color="var(--axis)" aria-label="skipped" />
+              ) : (
+                <IconCheck size={14} stroke={2.2} color="var(--t2)" aria-label="passed" />
+              )}
+              <span className="lg-id" style={{ color: c.state === 'skip' ? 'var(--t3)' : c.state === 'stop' ? 'var(--warn)' : undefined }}>{c.name}</span>
+              <span className="lg-track" style={{ height: 6 }}>
+                <span style={{ position: 'absolute', left: `${c.x}%`, width: `${c.w}%`, minWidth: c.w ? 2 : 0, height: 6, background: c.state === 'stop' ? 'var(--warn)' : c.name === 'providerProxy' ? 'var(--accent)' : 'var(--t2)' }} />
+              </span>
+              <span className="lg-num lg-r" style={{ color: c.state === 'skip' ? 'var(--t3)' : undefined }}>{c.label}</span>
+            </li>
+          ))}
+        </ol>
+        <p className="lg-muted" style={{ margin: 0, fontSize: 12 }}>Illustrative split of the recorded latency until the gateway logs per-step timings.</p>
+      </section>
+    </aside>
+  )
+}
+
+type ChainStep = { name: string; x: number; w: number; label: string; state: 'ok' | 'stop' | 'skip' }
+
+/** Illustrative per-step split of the recorded latency. Not measured. */
+function sampleChain(row: Row): ChainStep[] {
+  const blocked = row.statusCode === 429
+  const steps = [
+    ['requestId', 0.1],
+    ['rateLimiter', 0.4],
+    ['requestValidator', 0.3],
+    ['virtualKeyResolver', 1.2],
+    ['budgetEnforcer', 1.0],
+  ] as const
+  const pre = steps.reduce((a, [, v]) => a + v, 0)
+  const total = Math.max(row.latencyMs, pre)
+  let at = 0
+  const out: ChainStep[] = steps.map(([name, v], i) => {
+    const item: ChainStep = {
+      name,
+      x: (at / total) * 100,
+      w: (v / total) * 100,
+      label: `${v.toFixed(1)} ms`,
+      state: blocked && i === steps.length - 1 ? ('stop' as const) : ('ok' as const),
+    }
+    at += v
+    return item
+  })
+  const proxy = total - pre
+  out.push(
+    blocked
+      ? { name: 'providerProxy', x: 0, w: 0, label: 'skipped', state: 'skip' as const }
+      : { name: 'providerProxy', x: (pre / total) * 100, w: (proxy / total) * 100, label: ms(proxy), state: 'ok' as const },
+  )
+  return out
 }

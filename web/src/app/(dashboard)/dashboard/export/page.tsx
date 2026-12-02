@@ -1,40 +1,27 @@
 'use client'
 import { useState } from 'react'
+import { IconDownload } from '@tabler/icons-react'
 import { trpc } from '../../../../trpc/client.ts'
+import { SampleBadge, Section } from '../../../../components/ledger/primitives.tsx'
+import { LedgerRow, RowNote } from '../settings/LedgerRow.tsx'
 
-function ExportCard({ icon, title, description, children }: { icon: string; title: string; description: string; children: React.ReactNode }) {
-  return (
-    <div style={{ background: 'var(--surface)', borderRadius: 12, padding: 20 }}>
-      <div style={{ display: 'flex', alignItems: 'flex-start', gap: 12 }}>
-        <span style={{ fontSize: 24, flexShrink: 0, marginTop: 2 }}>{icon}</span>
-        <div style={{ flex: 1 }}>
-          <div style={{ fontWeight: 600, marginBottom: 4, fontSize: 13 }}>{title}</div>
-          <div style={{ fontSize: 12, color: 'var(--t3)', marginBottom: 12, lineHeight: 1.6 }}>{description}</div>
-          {children}
-        </div>
-      </div>
-    </div>
-  )
-}
+const NOT_WIRED = 'Not available yet. This export is not connected to the backend.'
 
-const selectStyle: React.CSSProperties = {
-  width: '100%', padding: '7px 10px', borderRadius: 8, border: '1px solid var(--border)',
-  fontSize: 12, background: 'var(--surface)', color: 'var(--t2)', outline: 'none', cursor: 'pointer',
-  marginBottom: 12, fontFamily: 'inherit',
-}
+const CONTROL_ROW: React.CSSProperties = { display: 'flex', flexWrap: 'wrap', gap: 8, alignItems: 'center' }
+const SELECT_STYLE: React.CSSProperties = { height: 36, width: 'auto', minWidth: 180, flex: '0 1 220px' }
 
 export default function ExportPage() {
   const [logDays, setLogDays] = useState('7')
   const [reportPeriod, setReportPeriod] = useState('this_month')
   const [webhookUrl, setWebhookUrl] = useState('')
   const [exporting, setExporting] = useState(false)
-  const [copied, setCopied] = useState(false)
 
   // Real export: download CSV from existing request logs
-  const { refetch: fetchLogs } = trpc.cost.getRequestLogs.useQuery(
+  const logsQuery = trpc.cost.getRequestLogs.useQuery(
     { days: Number(logDays), limit: 10000, offset: 0 },
     { enabled: false }
   )
+  const { refetch: fetchLogs } = logsQuery
 
   async function downloadLogsCsv() {
     setExporting(true)
@@ -59,90 +46,136 @@ export default function ExportPage() {
     setExporting(false)
   }
 
-  async function copyConnectionString() {
-    await navigator.clipboard.writeText('ch://ro_***@ch.tokenlens.ai:9000/logs')
-    setCopied(true)
-    setTimeout(() => setCopied(false), 2000)
-  }
+  const exportedEmpty =
+    !exporting && logsQuery.isFetched && logsQuery.isSuccess && (logsQuery.data?.rows.length ?? 0) === 0
 
   return (
-    <div style={{ padding: 24 }}>
-      <div style={{ marginBottom: 20 }}>
-        <div style={{ fontSize: 17, fontWeight: 600, letterSpacing: '-0.01em' }}>Export Center</div>
-        <div style={{ fontSize: 12, color: 'var(--t3)', marginTop: 2 }}>Download logs, cost data, and customer reports</div>
-      </div>
+    <div className="lg" style={{ maxWidth: 1080 }}>
+      <header className="lg-head">
+        <div>
+          <h1>Export</h1>
+          <div className="lg-head-sub">Download logs, cost data, and customer reports</div>
+        </div>
+      </header>
 
-      <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 16 }}>
-        {/* Request Logs CSV — REAL */}
-        <ExportCard icon="📊" title="Request Logs CSV" description="All requests with token counts, costs, latency, model. Up to 90 days.">
-          <select style={selectStyle} value={logDays} onChange={(e) => setLogDays(e.target.value)}>
-            <option value="7">Last 7 days</option>
-            <option value="30">Last 30 days</option>
-            <option value="90">Last 90 days</option>
-          </select>
-          <button
-            onClick={() => void downloadLogsCsv()}
-            disabled={exporting}
-            style={{ width: '100%', padding: '9px', borderRadius: 8, background: 'var(--pri)', color: '#fff', fontSize: 12, fontWeight: 500, border: 'none', cursor: exporting ? 'not-allowed' : 'pointer', opacity: exporting ? 0.7 : 1 }}>
-            {exporting ? 'Preparing…' : 'Export CSV'}
-          </button>
-        </ExportCard>
+      <Section title="Request logs">
+        <LedgerRow
+          label="Request logs CSV"
+          hint="All requests with token counts, costs, latency and model. Up to 90 days. Days are UTC."
+          htmlFor="export-days"
+        >
+          <div style={CONTROL_ROW}>
+            <select
+              id="export-days"
+              className="tl-select"
+              style={SELECT_STYLE}
+              value={logDays}
+              onChange={(e) => setLogDays(e.target.value)}
+            >
+              <option value="7">Last 7 days</option>
+              <option value="30">Last 30 days</option>
+              <option value="90">Last 90 days</option>
+            </select>
+            <button
+              type="button"
+              className="lg-btn"
+              data-variant="primary"
+              onClick={() => void downloadLogsCsv()}
+              disabled={exporting}
+            >
+              <IconDownload size={14} stroke={1.8} aria-hidden />
+              {exporting ? 'Preparing…' : 'Export CSV'}
+            </button>
+          </div>
+          {exporting && <RowNote tone="muted">Fetching requests. Large ranges can take a few seconds.</RowNote>}
+          {!exporting && logsQuery.isError && (
+            <RowNote tone="err">The export failed. Try again, or pick a shorter range.</RowNote>
+          )}
+          {exportedEmpty && (
+            <RowNote tone="muted">No requests in the last {logDays} days, so there is nothing to download.</RowNote>
+          )}
+        </LedgerRow>
+      </Section>
 
-        {/* Customer Margin Report — stub */}
-        <ExportCard icon="📈" title="Customer Margin Report" description="Per-customer AI cost vs revenue breakdown. Requires X-TL-User-Id tagging.">
-          <select style={selectStyle} value={reportPeriod} onChange={(e) => setReportPeriod(e.target.value)}>
-            <option value="this_month">This month</option>
-            <option value="last_month">Last month</option>
-            <option value="last_quarter">Last quarter</option>
-          </select>
-          <button
-            onClick={() => { /* TODO: trpc.export.getCustomerReport.useMutation() — generate PDF/CSV */ }}
-            style={{ width: '100%', padding: '9px', borderRadius: 8, background: 'var(--pri)', color: '#fff', fontSize: 12, fontWeight: 500, border: 'none', cursor: 'pointer' }}>
-            Export PDF Report
-          </button>
-          <div style={{ fontSize: 11, color: 'var(--t3)', marginTop: 6 }}>
-            {/* TODO: trpc.export.getCustomerReport.useMutation() */}
-            PDF export coming soon · CSV available above
+      <Section title="Customer margin report" action={<SampleBadge title={NOT_WIRED} />}>
+        <LedgerRow
+          label="Margin report PDF"
+          hint="Per-customer AI cost against revenue. Requires X-TL-User-Id tagging. PDF export is coming soon; the request logs CSV above is available now."
+          htmlFor="export-period"
+        >
+          <div style={CONTROL_ROW}>
+            <select
+              id="export-period"
+              className="tl-select"
+              style={SELECT_STYLE}
+              value={reportPeriod}
+              disabled
+              onChange={(e) => setReportPeriod(e.target.value)}
+            >
+              <option value="this_month">This month</option>
+              <option value="last_month">Last month</option>
+              <option value="last_quarter">Last quarter</option>
+            </select>
+            <button type="button" className="lg-btn" disabled title={NOT_WIRED}>
+              Export PDF report
+            </button>
           </div>
-        </ExportCard>
+        </LedgerRow>
+      </Section>
 
-        {/* Webhook — stub */}
-        <ExportCard icon="🔌" title="Webhook Export" description="Stream events to your data warehouse via webhook. Real-time push.">
-          <input
-            type="url"
-            value={webhookUrl}
-            onChange={(e) => setWebhookUrl(e.target.value)}
-            placeholder="https://your-endpoint.com/webhook"
-            style={{ ...selectStyle, marginBottom: 12, outline: 'none' }}
-          />
-          <button
-            onClick={() => { /* TODO: trpc.webhooks.configure.useMutation({ url: webhookUrl }) */ }}
-            style={{ width: '100%', padding: '9px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--surface)', fontSize: 12, color: 'var(--t2)', cursor: 'pointer' }}>
-            Configure Webhook
-          </button>
-          <div style={{ fontSize: 11, color: 'var(--t3)', marginTop: 6 }}>
-            {/* TODO: trpc.webhooks.configure.useMutation() */}
-            Webhook streaming coming soon
+      <Section title="Webhook export" action={<SampleBadge title={NOT_WIRED} />}>
+        <LedgerRow
+          label="Endpoint URL"
+          hint="Stream request events to your data warehouse in real time. Webhook streaming is coming soon."
+          htmlFor="export-webhook"
+        >
+          <div style={CONTROL_ROW}>
+            <input
+              id="export-webhook"
+              type="url"
+              className="tl-input"
+              style={{ height: 36, flex: '1 1 240px' }}
+              value={webhookUrl}
+              disabled
+              onChange={(e) => setWebhookUrl(e.target.value)}
+              placeholder="https://your-endpoint.com/webhook"
+            />
+            <button type="button" className="lg-btn" disabled title={NOT_WIRED}>
+              Configure webhook
+            </button>
           </div>
-        </ExportCard>
+        </LedgerRow>
+      </Section>
 
-        {/* ClickHouse Direct — stub */}
-        <ExportCard icon="🗄️" title="ClickHouse Direct" description="Read-only ClickHouse credentials for direct analytics queries.">
-          <div style={{ background: '#F5F5F5', borderRadius: 8, padding: '10px 12px', marginBottom: 12 }}>
-            <div style={{ fontSize: 11, color: '#6B7280', fontWeight: 500, marginBottom: 6 }}>Connection string</div>
-            <div style={{ fontFamily: 'monospace', fontSize: 10, color: '#0D0D0D' }}>ch://ro_***@ch.tokenlens.ai:9000/logs</div>
+      <Section title="ClickHouse direct access" action={<SampleBadge title={NOT_WIRED} />}>
+        <LedgerRow
+          label="Read-only credentials"
+          hint="Query your request logs directly with read-only ClickHouse credentials. Available once the access service is built."
+        >
+          <div style={CONTROL_ROW}>
+            <code
+              className="lg-id"
+              aria-label="Connection string, not available yet"
+              style={{
+                flex: '1 1 240px',
+                height: 36,
+                display: 'flex',
+                alignItems: 'center',
+                padding: '0 12px',
+                background: 'var(--surface)',
+                border: '1px solid var(--border)',
+                borderRadius: 8,
+                color: 'var(--t3)',
+              }}
+            >
+              ••••••
+            </code>
+            <button type="button" className="lg-btn" disabled title={NOT_WIRED}>
+              Reveal credentials
+            </button>
           </div>
-          <button
-            onClick={() => void copyConnectionString()}
-            style={{ width: '100%', padding: '9px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--surface)', fontSize: 12, color: 'var(--t2)', cursor: 'pointer' }}>
-            {copied ? 'Copied!' : 'Reveal Credentials'}
-          </button>
-          <div style={{ fontSize: 11, color: 'var(--t3)', marginTop: 6 }}>
-            {/* TODO: trpc.clickhouse.getCredentials.useMutation() — reveal real read-only credentials */}
-            Real credentials available when ClickHouse access router is built
-          </div>
-        </ExportCard>
-      </div>
+        </LedgerRow>
+      </Section>
     </div>
   )
 }

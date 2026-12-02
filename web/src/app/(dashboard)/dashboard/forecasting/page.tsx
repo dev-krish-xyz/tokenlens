@@ -1,177 +1,562 @@
 'use client'
-import { useQueryState, parseAsInteger } from 'nuqs'
+
+import { useMemo } from 'react'
+import Link from 'next/link'
+import { IconAlertTriangle, IconArrowDown, IconArrowUp, IconCircleCheck, IconClockHour4 } from '@tabler/icons-react'
 import { trpc } from '../../../../trpc/client.ts'
+import { BurnChart, type Projection } from '../../../../components/ledger/BurnChart.tsx'
 import {
-  AreaChart, Area, XAxis, YAxis, ReferenceLine, Tooltip, ResponsiveContainer,
-} from 'recharts'
+  Empty,
+  Meter,
+  Section,
+  SectionError,
+  Skel,
+  StatStrip,
+  StatStripSkeleton,
+  type StatItem,
+} from '../../../../components/ledger/primitives.tsx'
+import {
+  change,
+  lastDays,
+  money,
+  moneyAuto,
+  monthInfo,
+  pct,
+  shortDay,
+  signedPct,
+  type MonthInfo,
+} from '../../../../components/ledger/format.ts'
+import { providerName } from '../../../../features/cost-dashboard/overview/OverviewPage.tsx'
 
-const DATE_OPTIONS = [{ label: '7d', value: 7 }, { label: '30d', value: 30 }]
+// Growth steps for the "if traffic grows" table, applied to next month's run rate.
+const GROWTH = [0, 0.1, 0.25, 0.5, 1] as const
+// A model's recent trend is only meaningful with enough complete days behind it.
+const TREND_MIN_DAYS = 10
 
-function fmtDay(iso: string) {
-  const p = iso.split('-').map(Number)
-  return new Date((p[0] ?? 2000), (p[1] ?? 1) - 1, p[2] ?? 1)
-    .toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
-}
+export default function ForecastPage() {
+  const month = useMemo(() => monthInfo(), [])
+  const next = useMemo(() => {
+    const [y, m] = month.key.split('-').map(Number)
+    return monthInfo(new Date(Date.UTC(y ?? 1970, m ?? 1, 1)))
+  }, [month])
+  const trailingDates = useMemo(() => lastDays(31).slice(0, -1), [])
 
-function KpiCard({ label, value, delta, deltaColor }: { label: string; value: React.ReactNode; delta?: string; deltaColor?: string }) {
+  const mtdQ = trpc.cost.getDailySpend.useQuery({ days: month.dayOfMonth })
+  const byModelQ = trpc.cost.getDailySpendByModel.useQuery({ days: month.dayOfMonth })
+  const trailQ = trpc.cost.getDailySpend.useQuery({ days: 31 })
+  const wsQ = trpc.budget.getWorkspaceBudgetStatus.useQuery()
+
+  const elapsedDates = useMemo(() => month.dates.slice(0, month.dayOfMonth), [month])
+  const daily = useMemo(() => {
+    const map = new Map((mtdQ.data ?? []).map((r) => [r.day, r.totalCost]))
+    return elapsedDates.map((d) => map.get(d) ?? 0)
+  }, [mtdQ.data, elapsedDates])
+  const projection = useMemo(() => project(daily, month), [daily, month])
+  const mtd = daily.reduce((a, b) => a + b, 0)
+  const cap = wsQ.data?.cap ?? null
+
+  // Trailing 30 complete days, today excluded so a partial day does not drag the average.
+  const trailingAvg = useMemo(() => {
+    const map = new Map((trailQ.data ?? []).map((r) => [r.day, r.totalCost]))
+    return trailingDates.reduce((a, d) => a + (map.get(d) ?? 0), 0) / trailingDates.length
+  }, [trailQ.data, trailingDates])
+
+  const models = useMemo(() => {
+    const byKey = new Map<string, { model: string; provider: string; daily: number[] }>()
+    const idx = new Map(elapsedDates.map((d, i) => [d, i]))
+    for (const r of byModelQ.data ?? []) {
+      const i = idx.get(r.day)
+      if (i == null) continue
+      const key = `${r.provider}:${r.model}`
+      const entry = byKey.get(key) ?? { model: r.model, provider: r.provider, daily: new Array<number>(elapsedDates.length).fill(0) }
+      entry.daily[i] = (entry.daily[i] ?? 0) + r.totalCost
+      byKey.set(key, entry)
+    }
+    return [...byKey.entries()]
+      .map(([key, e]) => {
+        const p = project(e.daily, month)
+        const complete = e.daily.slice(0, -1)
+        const recent = complete.slice(-7)
+        const trend =
+          complete.length >= TREND_MIN_DAYS ? change(recent.reduce((a, b) => a + b, 0) / recent.length, p.ratePerDay) : null
+        return { key, model: e.model, provider: e.provider, mtd: e.daily.reduce((a, b) => a + b, 0), rate: p.ratePerDay, mid: p.mid, trend }
+      })
+      .filter((m) => m.mtd > 0)
+      .sort((a, b) => b.mid - a.mid)
+  }, [byModelQ.data, elapsedDates, month])
+
+  const noSpend = mtdQ.isSuccess && mtd === 0
+
   return (
-    <div style={{ background: 'var(--surface)', borderRadius: 12, padding: '16px 20px' }}>
-      <div style={{ fontSize: 11, color: '#9CA3AF', fontWeight: 400, marginBottom: 10 }}>{label}</div>
-      <div style={{ fontSize: 26, fontWeight: 600, color: '#0D0D0D', lineHeight: 1, letterSpacing: '-0.02em', marginBottom: 6 }}>{value}</div>
-      {delta && <div style={{ fontSize: 11, color: deltaColor ?? '#9CA3AF' }}>{delta}</div>}
+    <div className="lg">
+      <header className="lg-head">
+        <div>
+          <h1>Forecast</h1>
+          <div className="lg-head-sub">
+            Where {month.label} will close and what {next.label} costs at the same pace. Days are UTC.
+          </div>
+        </div>
+      </header>
+
+      <ForecastHero
+        month={month}
+        daily={daily}
+        mtd={mtd}
+        cap={cap}
+        projection={projection}
+        loading={mtdQ.isLoading || wsQ.isLoading}
+        error={mtdQ.isError}
+        onRetry={() => void mtdQ.refetch()}
+      />
+
+      <Section
+        title="Run rate by model"
+        meta={`${month.label} to date, projected to ${shortDay(month.dates[month.daysInMonth - 1] ?? '')}`}
+      >
+        {byModelQ.isError ? (
+          <SectionError onRetry={() => void byModelQ.refetch()} />
+        ) : (
+          <ModelRates rows={models} loading={byModelQ.isLoading} total={projection.mid} />
+        )}
+      </Section>
+
+      <Section title={`${next.label} at this rate`} meta={`${next.daysInMonth} days`} soft>
+        {mtdQ.isLoading || trailQ.isLoading || wsQ.isLoading ? (
+          <StatStripSkeleton labels={['At this month’s rate', 'At the 30-day average', 'Against workspace cap', 'Daily spend that fits the cap']} />
+        ) : mtdQ.isError || trailQ.isError ? (
+          <SectionError onRetry={() => void (mtdQ.isError ? mtdQ.refetch() : trailQ.refetch())} />
+        ) : noSpend && trailingAvg === 0 ? (
+          <Empty title="Nothing to project yet">Next month’s figures appear once there is spend to measure a rate from.</Empty>
+        ) : (
+          <NextMonth month={month} next={next} projection={projection} trailingAvg={trailingAvg} cap={cap} />
+        )}
+      </Section>
+
+      <Section
+        title="If traffic grows"
+        meta={`${next.label}, from this month’s daily rate`}
+      >
+        {mtdQ.isLoading || wsQ.isLoading ? (
+          [0, 1, 2, 3].map((i) => (
+            <div key={i} className="lg-row" style={{ height: 44, display: 'flex', alignItems: 'center' }}>
+              <Skel h={12} />
+            </div>
+          ))
+        ) : mtdQ.isError ? (
+          <SectionError onRetry={() => void mtdQ.refetch()} />
+        ) : noSpend ? (
+          <Empty title="Nothing to scale yet">Growth scenarios use this month’s daily rate, which is still zero.</Empty>
+        ) : (
+          <Growth base={projection.ratePerDay * next.daysInMonth} cap={cap} />
+        )}
+      </Section>
+
+      <footer className="lg-muted" style={{ fontSize: 12.5, borderTop: '1px solid var(--border)', paddingTop: 14 }}>
+        Projections use the average of this month’s complete days. The range covers 80% of outcomes given day-to-day
+        variation. All amounts in USD at list price.
+      </footer>
     </div>
   )
 }
 
-// ─── DEMO DATA — remove when real data flows ────────────────
-const DEMO_DAILY = Array.from({ length: 30 }, (_, i) => {
-  const d = new Date('2026-06-12')
-  d.setDate(d.getDate() - (29 - i))
-  const trend = 14 + i * 0.48
-  const wave = Math.sin(i * 0.71) * 4.2 + Math.cos(i * 1.3) * 2.1
-  const totalCost = parseFloat(Math.max(trend + wave, 4).toFixed(4))
-  return { day: d.toISOString().slice(0, 10), totalCost, requestCount: Math.round(totalCost * 39) }
-})
-const DEMO_TOP_MODELS = [
-  { model: 'gpt-4o', provider: 'openai', totalCost: 420.12, requestCount: 1840 },
-  { model: 'claude-3-5-sonnet-20241022', provider: 'anthropic', totalCost: 310.88, requestCount: 920 },
-  { model: 'gpt-4o-mini', provider: 'openai', totalCost: 180.44, requestCount: 4200 },
-  { model: 'claude-3-haiku-20240307', provider: 'anthropic', totalCost: 95.30, requestCount: 2100 },
-  { model: 'gemini-1.5-pro', provider: 'gemini', totalCost: 67.18, requestCount: 560 },
-]
-// ────────────────────────────────────────────────────────────
+// ── Hero: month-end projection ───────────────────────────────────────
 
-export default function ForecastingPage() {
-  const [days, setDays] = useQueryState('days', parseAsInteger.withDefault(7))
-
-  // Use real spend data for "actual" line
-  const { data: daily = [], isLoading } = trpc.cost.getDailySpend.useQuery({ days })
-  const { data: topModels = [] } = trpc.cost.getTopModels.useQuery({ days })
-  const { data: stats } = trpc.cost.getSummaryStats.useQuery({ days })
-
-  const displayDaily = (!isLoading && daily.length === 0) ? DEMO_DAILY.slice(-days) : daily
-  const displayModels = topModels.length === 0 && !isLoading ? DEMO_TOP_MODELS : topModels
-  // TODO: trpc.forecasting.getProjection.useQuery({ days }) — ML-based projection endpoint
-
-  // Client-side linear projection from actual data
-  const totalActual = displayDaily.reduce((s, d) => s + d.totalCost, 0)
-  const dailyAvg = displayDaily.length > 0 ? totalActual / displayDaily.length : 0
-  const daysInMonth = 30
-  const projected = dailyAvg * daysInMonth
-  const burnRate = dailyAvg
-  const maxModelCost = Math.max(...displayModels.map((m) => m.totalCost), 1)
-
-  // Build chart data: actual + forecast extension
-  const today = new Date()
-  const chartData = [
-    ...displayDaily.map((d) => ({ day: d.day, actual: d.totalCost, forecast: undefined as number | undefined })),
-    // Add forecast dots for next 7 days
-    ...Array.from({ length: 7 }).map((_, i) => {
-      const d = new Date(today)
-      d.setDate(d.getDate() + i + 1)
-      const iso = d.toISOString().slice(0, 10)
-      return { day: iso, actual: undefined as number | undefined, forecast: dailyAvg }
-    }),
-  ]
+function ForecastHero({
+  month,
+  daily,
+  mtd,
+  cap,
+  projection,
+  loading,
+  error,
+  onRetry,
+}: {
+  month: MonthInfo
+  daily: number[]
+  mtd: number
+  cap: number | null
+  projection: Projection
+  loading: boolean
+  error: boolean
+  onRetry: () => void
+}) {
+  const daysLeft = month.daysInMonth - month.dayOfMonth
+  const capStatus = useMemo(() => capOutlook(daily, month, cap, projection), [daily, month, cap, projection])
+  const empty = !loading && !error && mtd === 0
 
   return (
-    <div style={{ padding: 24 }}>
-      {/* Header */}
-      <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between', marginBottom: 20 }}>
-        <div>
-          <div style={{ fontSize: 17, fontWeight: 600, letterSpacing: '-0.01em' }}>Forecasting</div>
-          <div style={{ fontSize: 12, color: 'var(--t3)', marginTop: 2 }}>Spend projections based on current burn rate</div>
-        </div>
-        <div style={{ display: 'flex', gap: 4, background: 'var(--border)', borderRadius: 10, padding: 4 }}>
-          {DATE_OPTIONS.map((opt) => (
-            <button key={opt.value} onClick={() => void setDays(opt.value)}
-              style={{ padding: '6px 14px', borderRadius: 7, fontSize: 12, fontWeight: 500, cursor: 'pointer', border: 'none', background: days === opt.value ? 'var(--surface)' : 'transparent', color: days === opt.value ? 'var(--t1)' : 'var(--t3)', boxShadow: days === opt.value ? '0 1px 4px rgba(0,0,0,.08)' : 'none' }}>
-              {opt.label}
-            </button>
-          ))}
-        </div>
-      </div>
-
-      {/* KPIs */}
-      <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4,1fr)', gap: 12, marginBottom: 20 }}>
-        <KpiCard label="Actual Spend" value={`$${totalActual.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`} delta={`last ${days} days`} deltaColor="var(--t3)" />
-        <KpiCard label="Projected MTD" value={`$${projected.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`} delta="at current burn rate" deltaColor="var(--warn)" />
-        <KpiCard label="Burn Rate" value={`$${burnRate.toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/day`} delta="→ daily average" deltaColor="var(--t3)" />
-        <KpiCard
-          label="30-Day Forecast"
-          value={`$${(burnRate * 30).toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 })}`}
-          // TODO: trpc.forecasting.getProjection.useQuery() for ML-based 30-day forecast
-          delta="linear projection"
-          deltaColor="var(--t3)"
-        />
-      </div>
-
-      {/* Forecast chart */}
-      <div style={{ background: 'var(--surface)', borderRadius: 12, padding: 18, marginBottom: 16 }}>
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', marginBottom: 14 }}>
-          <div style={{ fontSize: 13, fontWeight: 500 }}>30-Day Spend Forecast</div>
-          <div style={{ display: 'flex', gap: 16 }}>
-            <span style={{ fontSize: 11, color: 'var(--t3)', display: 'flex', alignItems: 'center', gap: 4 }}>
-              <span style={{ width: 24, height: 2, background: 'var(--pri)', display: 'inline-block' }} />Actual
+    <section
+      aria-labelledby="fc-hero"
+      className="lg-cols"
+      style={{ padding: '28px 0 30px', borderTop: '1px solid var(--rule)', borderBottom: '1px solid var(--border)', gap: '32px 56px' }}
+    >
+      <div style={{ flex: '1 1 300px', maxWidth: 360, display: 'flex', flexDirection: 'column', gap: 18 }}>
+        <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+          <h2 id="fc-hero" style={{ margin: 0, fontSize: 14, fontWeight: 600 }}>
+            {month.label} month-end forecast
+          </h2>
+          {loading ? (
+            <Skel w={240} h={48} />
+          ) : (
+            <span className="lg-num" style={{ fontSize: 48, fontWeight: 500, letterSpacing: '-0.04em', lineHeight: 1 }}>
+              {error ? '–' : money(projection.mid, 0)}
             </span>
-            <span style={{ fontSize: 11, color: 'var(--t3)', display: 'flex', alignItems: 'center', gap: 4 }}>
-              <span style={{ width: 24, height: 2, background: 'var(--pri)', display: 'inline-block', opacity: 0.5, borderBottom: '2px dashed' }} />Forecast
+          )}
+          {!loading && !error && mtd > 0 && (
+            <span className="lg-num lg-muted" style={{ fontSize: 14 }}>
+              likely between {money(projection.low, 0)} and {money(projection.high, 0)}
             </span>
-          </div>
+          )}
+          {!loading && !error && mtd > 0 && <CapLine status={capStatus} cap={cap} />}
         </div>
-        {isLoading ? (
-          <div style={{ height: 160, background: '#F5F5F5', borderRadius: 8 }} />
-        ) : (
-          <ResponsiveContainer width="100%" height={160}>
-            <AreaChart data={chartData} margin={{ top: 4, right: 4, bottom: 0, left: 0 }}>
-              <defs>
-                <linearGradient id="fg" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="#6366F1" stopOpacity={0.05} />
-                  <stop offset="100%" stopColor="#6366F1" stopOpacity={0} />
-                </linearGradient>
-              </defs>
-              <XAxis dataKey="day" tickFormatter={fmtDay} tick={{ fontSize: 9, fill: '#787585' }} axisLine={false} tickLine={false} />
-              <YAxis hide />
-              <Tooltip
-                contentStyle={{ background: 'var(--surface)', border: '1px solid var(--border)', borderRadius: 8, fontSize: 12 }}
-                formatter={(v: unknown) => [`$${typeof v === 'number' ? v.toFixed(4) : v}`, '']}
-                labelFormatter={(l: unknown) => typeof l === 'string' ? fmtDay(l) : String(l)}
-              />
-              {stats?.totalCost != null && stats.totalCost > 0 && (
-                <ReferenceLine y={stats.totalCost * 2} stroke="#BA1A1A" strokeDasharray="4 3" label={{ value: 'Budget', fill: '#BA1A1A', fontSize: 9 }} />
-              )}
-              <Area type="monotone" dataKey="actual" stroke="#6366F1" strokeWidth={2} fill="url(#fg)" dot={false} connectNulls={false} />
-              <Area type="monotone" dataKey="forecast" stroke="#6366F1" strokeWidth={1.5} strokeDasharray="5 4" fill="none" dot={false} connectNulls={false} opacity={0.6} />
-            </AreaChart>
-          </ResponsiveContainer>
+        {!loading && !error && (
+          <dl className="lg-dl lg-num">
+            <dt>Spent so far</dt>
+            <dd>{money(mtd)}</dd>
+            <dt>Daily run rate</dt>
+            <dd>{money(projection.ratePerDay)}</dd>
+            <dt>Workspace cap</dt>
+            <dd>{cap != null ? money(cap, 0) : <Link href="/dashboard/budget">Set a cap</Link>}</dd>
+            {cap != null && (
+              <>
+                <dt>Reaches cap</dt>
+                <dd style={{ color: capStatus.kind === 'reached' ? 'var(--err)' : capStatus.kind === 'will-pass' ? 'var(--warn)' : undefined }}>
+                  {capStatus.kind === 'reached'
+                    ? `Reached ${shortDay(capStatus.date)}`
+                    : capStatus.kind === 'will-pass'
+                      ? `Around ${shortDay(capStatus.date)}`
+                      : 'Not this month'}
+                </dd>
+              </>
+            )}
+            <dt>Days left</dt>
+            <dd>{daysLeft}</dd>
+          </dl>
         )}
-        <div style={{ fontSize: 11, color: 'var(--t3)', marginTop: 8, textAlign: 'center' }}>
-          {/* TODO: trpc.forecasting.getProjection.useQuery() — replace linear projection with ML model */}
-          Linear projection based on last {days} days · ML forecasting coming soon
-        </div>
       </div>
+      <div style={{ flex: '999 1 460px', minWidth: 0 }}>
+        {error ? (
+          <SectionError onRetry={onRetry} />
+        ) : loading ? (
+          <Skel h={300} />
+        ) : empty ? (
+          <Empty title={`No spend in ${month.label} yet`} action={<Link href="/dashboard/logs">View requests</Link>}>
+            The forecast starts once a request with a cost goes through the gateway this month.
+          </Empty>
+        ) : (
+          <BurnChart daily={daily} dates={month.dates} cap={cap} projection={projection} />
+        )}
+      </div>
+    </section>
+  )
+}
 
-      {/* Model forecast */}
-      <div style={{ background: 'var(--surface)', borderRadius: 12, padding: 18 }}>
-        <div style={{ fontSize: 13, fontWeight: 500, marginBottom: 14 }}>Model Cost Forecast (30d linear)</div>
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
-            {displayModels.slice(0, 5).map((m) => {
-              const projected30 = m.totalCost * (30 / days)
-              const pct = (m.totalCost / maxModelCost) * 100
-              return (
-                <div key={m.model}>
-                  <div style={{ display: 'flex', justifyContent: 'space-between', marginBottom: 4, fontSize: 12 }}>
-                    <span style={{ fontFamily: 'monospace', fontSize: 11 }}>{m.model}</span>
-                    <span style={{ fontFamily: 'monospace', color: 'var(--warn)' }}>${projected30.toLocaleString('en-US', { minimumFractionDigits: 0, maximumFractionDigits: 0 })} projected</span>
-                  </div>
-                  <div style={{ height: 5, background: 'var(--border)', borderRadius: 9999, overflow: 'hidden' }}>
-                    <div style={{ height: '100%', borderRadius: 9999, background: 'var(--pri)', width: `${pct}%` }} />
-                  </div>
-                </div>
-              )
-            })}
+type CapStatus =
+  | { kind: 'none' }
+  | { kind: 'under' }
+  | { kind: 'reached'; date: string }
+  | { kind: 'will-pass'; date: string }
+
+function CapLine({ status, cap }: { status: CapStatus; cap: number | null }) {
+  const line = (icon: React.ReactNode, color: string, text: React.ReactNode) => (
+    <p style={{ margin: '6px 0 0', fontSize: 14, lineHeight: 1.5, color: 'var(--t2)', display: 'flex', gap: 8, alignItems: 'flex-start' }}>
+      <span style={{ display: 'inline-flex', paddingTop: 2, color }}>{icon}</span>
+      <span>{text}</span>
+    </p>
+  )
+  if (status.kind === 'none' || cap == null)
+    return line(
+      <IconCircleCheck size={16} stroke={2} aria-hidden />,
+      'var(--t3)',
+      <>No workspace cap is set, so nothing will be blocked.</>,
+    )
+  if (status.kind === 'reached')
+    return line(
+      <IconAlertTriangle size={16} stroke={2} aria-label="Critical" />,
+      'var(--err)',
+      <>
+        <strong style={{ color: 'var(--err)', fontWeight: 500 }}>Cap reached.</strong> Spend passed the {money(cap, 0)} cap on{' '}
+        {shortDay(status.date)}. New requests are blocked until it is raised or the month ends.
+      </>,
+    )
+  if (status.kind === 'will-pass')
+    return line(
+      <IconClockHour4 size={16} stroke={2} aria-label="Warning" />,
+      'var(--warn)',
+      <>
+        <strong style={{ color: 'var(--warn)', fontWeight: 500 }}>At risk.</strong> At this rate spend reaches the {money(cap, 0)} cap
+        around <span className="lg-num" style={{ color: 'var(--t1)' }}>{shortDay(status.date)}</span>, then requests are blocked.
+      </>,
+    )
+  return line(
+    <IconCircleCheck size={16} stroke={2} aria-hidden />,
+    'var(--accent)',
+    <>
+      <strong style={{ color: 'var(--t1)', fontWeight: 500 }}>On pace.</strong> Expected to stay under the {money(cap, 0)} cap.
+    </>,
+  )
+}
+
+/** Whether and when the running total reaches the cap this month. */
+function capOutlook(daily: number[], month: MonthInfo, cap: number | null, projection: Projection): CapStatus {
+  if (cap == null) return { kind: 'none' }
+  let run = 0
+  for (let i = 0; i < daily.length; i++) {
+    run += daily[i] ?? 0
+    if (run >= cap) return { kind: 'reached', date: month.dates[i] ?? '' }
+  }
+  if (projection.ratePerDay <= 0) return { kind: 'under' }
+  const daysOut = (cap - run) / projection.ratePerDay
+  const idx = Math.floor(month.dayOfMonth - 1 + month.todayElapsed + daysOut)
+  return idx < month.daysInMonth ? { kind: 'will-pass', date: month.dates[idx] ?? '' } : { kind: 'under' }
+}
+
+/** Run-rate projection with an 80% band from day-to-day variance. Same method as the Overview. */
+function project(daily: number[], month: MonthInfo): Projection {
+  const mtd = daily.reduce((a, b) => a + b, 0)
+  const complete = daily.slice(0, -1)
+  const rate = complete.length
+    ? complete.reduce((a, b) => a + b, 0) / complete.length
+    : (daily[0] ?? 0) / Math.max(0.05, month.todayElapsed)
+  const remaining = month.daysInMonth - month.dayOfMonth + (1 - month.todayElapsed)
+  const today = daily[daily.length - 1] ?? 0
+  const todayLeft = Math.max(0, rate - today) * 1
+  const mid = mtd + todayLeft + rate * (month.daysInMonth - month.dayOfMonth)
+  const mean = rate
+  const variance = complete.length > 1 ? complete.reduce((a, v) => a + (v - mean) ** 2, 0) / (complete.length - 1) : (rate * 0.2) ** 2
+  const spread = 1.28 * Math.sqrt(variance) * Math.sqrt(Math.max(0, remaining))
+  return { mid, low: Math.max(mtd, mid - spread), high: mid + spread, ratePerDay: rate }
+}
+
+// ── Run rate by model ────────────────────────────────────────────────
+
+const MODEL_COLS = 'minmax(170px, 1.5fr) 96px 110px 104px 96px 128px minmax(150px, 1fr)'
+
+type ModelRate = { key: string; model: string; provider: string; mtd: number; rate: number; mid: number; trend: number | null }
+
+function ModelRates({ rows, loading, total }: { rows: ModelRate[]; loading: boolean; total: number }) {
+  const top = rows[0]?.mid ?? 0
+  const sum = rows.reduce((a, r) => a + r.mid, 0) || total
+  return (
+    <div className="lg-scroll">
+      <div style={{ minWidth: 880 }}>
+        <div className="lg-th" style={{ display: 'grid', gridTemplateColumns: MODEL_COLS, gap: 14, height: 36, alignItems: 'center' }}>
+          <span>Model</span>
+          <span>Provider</span>
+          <span className="lg-r">Spent so far</span>
+          <span className="lg-r">Per day</span>
+          <span className="lg-r" title="Last 7 complete days against the month average">7-day trend</span>
+          <span
+            className="lg-r"
+            style={{ color: 'var(--t1)', fontWeight: 500, display: 'inline-flex', alignItems: 'center', justifyContent: 'flex-end', gap: 4 }}
+          >
+            Month-end
+            <IconArrowDown size={12} stroke={2.2} aria-label="sorted descending" />
+          </span>
+          <span>Share of forecast</span>
+        </div>
+        {loading &&
+          [0, 1, 2, 3].map((i) => (
+            <div key={i} className="lg-row" style={{ height: 44, display: 'flex', alignItems: 'center' }}>
+              <Skel h={12} />
+            </div>
+          ))}
+        {!loading && rows.length === 0 && (
+          <Empty title="No model spend this month">Each model gets a run rate once it has spend in the current month.</Empty>
+        )}
+        {rows.map((r) => (
+          <div
+            key={r.key}
+            className="lg-row"
+            style={{ display: 'grid', gridTemplateColumns: MODEL_COLS, gap: 14, height: 44, alignItems: 'center', fontSize: 13.5 }}
+          >
+            <span className="lg-id lg-ellip">{r.model}</span>
+            <span className="lg-2">{providerName(r.provider)}</span>
+            <span className="lg-num lg-r lg-2">{money(r.mtd)}</span>
+            <span className="lg-num lg-r lg-2">{moneyAuto(r.rate)}</span>
+            <span className="lg-num lg-r" style={{ fontSize: 13, color: 'var(--t2)', display: 'inline-flex', alignItems: 'center', justifyContent: 'flex-end', gap: 2 }}>
+              {r.trend == null ? (
+                <span className="lg-muted">–</span>
+              ) : (
+                <>
+                  {r.trend > 0 && <IconArrowUp size={12} stroke={2.4} aria-label="up" />}
+                  {r.trend < 0 && <IconArrowDown size={12} stroke={2.4} aria-label="down" />}
+                  {signedPct(r.trend)}
+                </>
+              )}
+            </span>
+            <span className="lg-num lg-r" style={{ fontWeight: 500 }}>{money(r.mid)}</span>
+            <span style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
+              <Meter pct={top ? (r.mid / top) * 100 : 0} color="var(--t1)" />
+              <span className="lg-num lg-muted" style={{ fontSize: 12.5, width: 44, textAlign: 'right', flex: 'none' }}>
+                {sum ? pct((r.mid / sum) * 100) : '0%'}
+              </span>
+            </span>
           </div>
+        ))}
+        {!loading && rows.length > 1 && (
+          <div
+            style={{ display: 'grid', gridTemplateColumns: MODEL_COLS, gap: 14, height: 46, alignItems: 'center', fontSize: 13.5, fontWeight: 600, borderBottom: '1px solid var(--rule)' }}
+          >
+            <span>Total</span>
+            <span />
+            <span className="lg-num lg-r">{money(rows.reduce((a, r) => a + r.mtd, 0))}</span>
+            <span className="lg-num lg-r">{moneyAuto(rows.reduce((a, r) => a + r.rate, 0))}</span>
+            <span />
+            <span className="lg-num lg-r">{money(sum)}</span>
+            <span className="lg-num lg-muted" style={{ fontWeight: 400, fontSize: 12.5 }}>100%</span>
+          </div>
+        )}
+        {!loading && rows.length > 0 && (
+          <p className="lg-muted" style={{ margin: '12px 0 0', fontSize: 12.5 }}>
+            Trend compares the last 7 complete days with the month average. It needs {TREND_MIN_DAYS} complete days.
+          </p>
+        )}
       </div>
     </div>
+  )
+}
+
+// ── Next month ───────────────────────────────────────────────────────
+
+function NextMonth({
+  month,
+  next,
+  projection,
+  trailingAvg,
+  cap,
+}: {
+  month: MonthInfo
+  next: MonthInfo
+  projection: Projection
+  trailingAvg: number
+  cap: number | null
+}) {
+  const atRate = projection.ratePerDay * next.daysInMonth
+  const atTrailing = trailingAvg * next.daysInMonth
+  const vsThis = change(atRate, projection.mid)
+  const items: StatItem[] = [
+    {
+      label: 'At this month’s rate',
+      value: money(atRate, 0),
+      delta:
+        vsThis == null
+          ? { value: 'no rate yet', tone: 'muted' }
+          : {
+              value: `${signedPct(vsThis)} vs ${month.label} forecast`,
+              direction: vsThis > 0 ? 'up' : vsThis < 0 ? 'down' : null,
+            },
+    },
+    {
+      label: 'At the 30-day average',
+      value: money(atTrailing, 0),
+      delta: { value: `${moneyAuto(trailingAvg)} per day`, tone: 'muted' },
+    },
+  ]
+  if (cap != null) {
+    const used = (atRate / cap) * 100
+    const fit = cap / next.daysInMonth
+    items.push(
+      {
+        label: 'Against workspace cap',
+        value: pct(used, 0),
+        delta:
+          atRate > cap
+            ? { value: `${money(atRate - cap, 0)} over ${money(cap, 0)}`, direction: 'up', tone: 'bad' }
+            : { value: `${money(cap - atRate, 0)} of ${money(cap, 0)} left`, tone: 'muted' },
+      },
+      {
+        label: 'Daily spend that fits the cap',
+        value: moneyAuto(fit),
+        delta:
+          projection.ratePerDay > fit
+            ? { value: `now ${moneyAuto(projection.ratePerDay)} per day`, direction: 'up', tone: 'bad' }
+            : { value: `now ${moneyAuto(projection.ratePerDay)} per day`, tone: 'muted' },
+      },
+    )
+  } else {
+    items.push({ label: 'Against workspace cap', value: 'No cap', delta: { value: 'nothing will be blocked', tone: 'muted' } })
+  }
+  return (
+    <>
+      <StatStrip items={items} />
+      {cap == null && (
+        <p className="lg-muted" style={{ margin: '10px 0 0', fontSize: 12.5 }}>
+          <Link href="/dashboard/budget">Set a workspace cap</Link> to see how next month compares.
+        </p>
+      )}
+    </>
+  )
+}
+
+// ── Growth scenarios ─────────────────────────────────────────────────
+
+const GROWTH_COLS = 'minmax(140px, 1fr) 140px minmax(160px, 1.4fr) minmax(170px, 1.2fr)'
+
+function Growth({ base, cap }: { base: number; cap: number | null }) {
+  const top = base * (1 + (GROWTH[GROWTH.length - 1] ?? 0))
+  const scaleMax = Math.max(top, cap ?? 0)
+  const capTick = cap != null && scaleMax > 0 ? (cap / scaleMax) * 100 : undefined
+  const headroom = cap != null && base > 0 ? cap / base - 1 : null
+  return (
+    <>
+      <div className="lg-scroll">
+        <div style={{ minWidth: 640 }}>
+          <div className="lg-th" style={{ display: 'grid', gridTemplateColumns: GROWTH_COLS, gap: 16, height: 36, alignItems: 'center' }}>
+            <span>Traffic</span>
+            <span className="lg-r">Next month</span>
+            <span>{cap != null ? 'Against cap' : 'Relative cost'}</span>
+            <span>Outcome</span>
+          </div>
+          {GROWTH.map((g) => {
+            const v = base * (1 + g)
+            const over = cap != null && v > cap
+            const near = cap != null && !over && v > cap * 0.9
+            return (
+              <div
+                key={g}
+                className="lg-row"
+                style={{ display: 'grid', gridTemplateColumns: GROWTH_COLS, gap: 16, height: 44, alignItems: 'center', fontSize: 13.5 }}
+              >
+                <span className={g === 0 ? undefined : 'lg-num'}>{g === 0 ? 'Same as now' : `+${Math.round(g * 100)}%`}</span>
+                <span className="lg-num lg-r" style={{ fontWeight: 500 }}>{money(v, 0)}</span>
+                <Meter
+                  pct={scaleMax ? (v / scaleMax) * 100 : 0}
+                  color={over ? 'var(--err)' : near ? 'var(--warn)' : 'var(--t1)'}
+                  {...(capTick != null ? { tick: capTick } : {})}
+                />
+                <span style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 13, color: over ? 'var(--err)' : near ? 'var(--warn)' : 'var(--t3)' }}>
+                  {cap == null ? (
+                    'No cap set'
+                  ) : over ? (
+                    <>
+                      <IconAlertTriangle size={14} stroke={2} aria-hidden />
+                      Over cap by <span className="lg-num">{money(v - cap, 0)}</span>
+                    </>
+                  ) : near ? (
+                    <>
+                      <IconClockHour4 size={14} stroke={2} aria-hidden />
+                      Within 10% of cap
+                    </>
+                  ) : (
+                    <>
+                      <span className="lg-num">{money(cap - v, 0)}</span> under cap
+                    </>
+                  )}
+                </span>
+              </div>
+            )
+          })}
+        </div>
+      </div>
+      <p className="lg-muted" style={{ margin: '12px 0 0', fontSize: 12.5 }}>
+        {headroom == null
+          ? 'Assumes the same mix of models and the same cost per request.'
+          : headroom <= 0
+            ? 'Next month passes the cap even with no growth. Assumes the same model mix and cost per request.'
+            : `Traffic can grow about ${Math.floor(headroom * 100)}% before next month reaches the cap. Assumes the same model mix and cost per request.`}
+        {capTick != null && ' The tick marks the cap.'}
+      </p>
+    </>
   )
 }

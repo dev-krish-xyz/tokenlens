@@ -29,4 +29,11 @@ describe('highlightCode', () => {
     const rebuilt = lines.map((l) => l.tokens.map((t) => t.v).join('')).join('\n')
     expect(rebuilt).toBe(src)
   })
+
+  test('python comments and curl continuation lines', () => {
+    expect(highlightCode('# set the key')[0]!.tokens).toEqual([{ t: 'comment', v: '# set the key' }])
+    const flag = highlightCode('  -H "X-TL-Feature: search" \\')[0]!.tokens
+    expect(flag.find((t) => t.t === 'prop')?.v).toBe('-H')
+    expect(flag.find((t) => t.t === 'str')?.v).toBe('"X-TL-Feature: search"')
+  })
 })

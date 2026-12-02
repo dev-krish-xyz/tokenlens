@@ -36,6 +36,9 @@ const KEYWORDS = new Set([
   'if',
   'else',
   'typeof',
+  'None',
+  'True',
+  'False',
 ])
 
 const FN_CALL = /^(?:[A-Za-z_$][\w$]*)(?=\s*\()/
@@ -54,12 +57,12 @@ export function highlightCode(source: string): CodeLine[] {
 function tokenizeLine(line: string): CodeToken[] {
   // Full-line // comment
   const trimmed = line.trimStart()
-  if (trimmed.startsWith('//')) {
+  if (trimmed.startsWith('//') || trimmed.startsWith('# ')) {
     return [{ t: 'comment', v: line }]
   }
 
   // Shell: treat curl and backslash continuations simply
-  if (trimmed.startsWith('curl ')) {
+  if (trimmed.startsWith('curl ') || /^-[A-Za-z]/.test(trimmed)) {
     return tokenizeShell(line)
   }
 

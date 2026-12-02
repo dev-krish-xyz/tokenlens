@@ -62,9 +62,12 @@ mock.module('@tokenlens/shared/services/ssrfGuard', () => ({
   isPrivateIp: () => false,
 }))
 
-// Both getCurrentSpend and incrementSpend included to prevent cross-file poisoning
+// Bun keeps the first mock of a module for later test files, so this must export
+// every budgetService function any worker file imports (ingestionProcessor needs
+// adjustSpend). File order differs between macOS and Linux CI.
 mock.module('@tokenlens/shared/services/budgetService', () => ({
   getCurrentSpend: mockGetCurrentSpend,
+  adjustSpend: mock(async () => {}),
   incrementSpend: mock(async () => {}),
 }))
 

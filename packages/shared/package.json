@@ -1,0 +1,43 @@
+{
+  "name": "@tokenlens/shared",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": "./src/index.ts",
+    "./keyVault": "./src/services/keyVault.ts",
+    "./virtualKeyRepo": "./src/db/repositories/virtualKeyRepo.ts",
+    "./pricingRepo": "./src/db/repositories/pricingRepo.ts",
+    "./clickhouse/writer": "./src/clickhouse/writer.ts",
+    "./queues/definitions": "./src/queues/definitions.ts",
+    "./queues/types": "./src/queues/types.ts",
+    "./workspaceRepo": "./src/db/repositories/workspaceRepo.ts",
+    "./workspaceMemberRepo": "./src/db/repositories/workspaceMemberRepo.ts",
+    "./clickhouse/queries": "./src/clickhouse/queries.ts",
+    "./services/budgetService": "./src/services/budgetService.ts",
+    "./services/budgetStatusService": "./src/services/budgetStatusService.ts",
+    "./services/ssrfGuard": "./src/services/ssrfGuard.ts",
+    "./alertConfigRepo": "./src/db/repositories/alertConfigRepo.ts",
+    "./inviteRepo": "./src/db/repositories/inviteRepo.ts",
+    "./services/planService": "./src/services/planService.ts",
+    "./services/usageService": "./src/services/usageService.ts"
+  },
+  "scripts": {
+    "test": "bun test",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@clickhouse/client": "^1.11.2",
+    "bullmq": "^5.56.2",
+    "drizzle-orm": "^0.43.1",
+    "ioredis": "^5.11.0",
+    "pg": "^8.16.0",
+    "zod": "^3.25.28"
+  },
+  "devDependencies": {
+    "@types/bun": "latest",
+    "@types/pg": "^8.11.13",
+    "drizzle-kit": "^0.31.1",
+    "typescript": "*"
+  }
+}

@@ -1,0 +1,27 @@
+{
+  "version": "7",
+  "dialect": "postgresql",
+  "entries": [
+    {
+      "idx": 0,
+      "version": "7",
+      "when": 1780395509405,
+      "tag": "0000_dark_maestro",
+      "breakpoints": true
+    },
+    {
+      "idx": 1,
+      "version": "7",
+      "when": 1781179926342,
+      "tag": "0001_add_workspace_invites",
+      "breakpoints": true
+    },
+    {
+      "idx": 2,
+      "version": "7",
+      "when": 1781185878111,
+      "tag": "0002_add_workspace_plan_tier",
+      "breakpoints": true
+    }
+  ]
+}

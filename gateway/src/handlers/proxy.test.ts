@@ -6,6 +6,7 @@ import {
   RateLimitError,
   ValidationError,
   ProviderError,
+  BudgetExceededError,
 } from '../../../packages/shared/src/errors'
 import { calculateCost } from '../../../packages/shared/src/services/costCalculator'
 import type { WorkspaceContext } from '../../../packages/shared/src/types'
@@ -29,6 +30,9 @@ mock.module('@tokenlens/shared', () => ({
   RateLimitError,
   ValidationError,
   ProviderError,
+  // Every error class gateway code imports must be here: Bun keeps the first
+  // mock of a module for later test files, and Linux CI loads this file first.
+  BudgetExceededError,
   calculateCost,
 }))
 
